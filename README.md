@@ -13,56 +13,36 @@ project's claim is precise about which layer it means, and so is this file.
 The datasheet is `docs/info.md`. The pin map, tile count and source list are in
 `info.yaml`.
 
-## ⛔ THIS IS NOT A SUBMITTABLE TREE YET, AND THE TOOLING SAYS SO RATHER THAN THIS FILE
+## Status: submitted to TTSKY26c
 
-`assemble.sh` **exits 3** and names what is missing. That is deliberate: an
-incomplete tree must not exit 0, because a caller that reads only the exit code
-would otherwise ship it.
+This design was submitted to the TinyTapeout TTSKY26c shuttle as project
+`tt_um_saltworks_ndf_c32` (project 5500). The shuttle's repository,
+[TinyTapeout/tinytapeout-sky-26c](https://github.com/TinyTapeout/tinytapeout-sky-26c),
+took it from this repository's commit `01e19f7` in its commit `17b56199e6` on
+2026-09-07, and the chip is made from that revision. The hardening run that
+produced the submitted layout is this repository's Actions run 34058427540.
 
-```
-present   info.yaml · src/config.json · docs/info.md · README.md · assemble.sh
-missing   test/   — a cocotb bench (see below: blocked, not merely unwritten)
-derived   src/*.v — copied from SaltWorks/Silicon/RTL/ by assemble.sh, never
-                    committed here
-```
+On 2026-11-13 the shuttle's copy of the datasheet gained an erratum for the RISC-V
+core (TinyTapeout/tinytapeout-sky-26c#401, commit `30c4fad494`): SRA, SRAI and LW
+do not conform on the fabricated core. The same erratum, with its causes and
+software workarounds, is in [`docs/info.md`](docs/info.md).
 
-**Why the RTL is derived and not checked in:** it lives in one place, because that
-is the source both the Lean equivalence proof and `Flow/synth.sh` read. A second
-committed copy is a copy a human maintains, and a copy a human maintains drifts.
+`src/` is byte-identical to `01e19f7`. Later commits here change documentation,
+comments and the repository's own checks, not the design.
 
-**Why the bench is blocked rather than lazy:** a testbench binds `PROJECT_SOURCES`,
-which must agree with `source_files`, which follows `top_module` — and which top
-ships is not yet ruled. A bench written against the wrong top is wasted twice.
+## What is in this tree
 
-## Building the submission tree
+| path | what |
+|---|---|
+| `src/` | the submitted RTL: the top module `tt_um_saltworks_ndf_c32` and the seven other files it is built from, listed in `info.yaml` under `source_files`. `mac_cell_signed_shell.v` and `ser_organ.v` are gate-level netlists emitted from Lean models, built from sky130 standard cells. |
+| `test/` | the cocotb bench: `make` in `test/` runs it at RTL, and `make GATES=yes` against the post-layout gate-level netlist |
+| `docs/info.md` | the datasheet, with the erratum |
+| `info.yaml` | the TinyTapeout manifest: the pin map, the tile count and the source list |
 
-```sh
-./assemble.sh <target-dir>     # refuses first, copies second
-```
+The Lean models, their proofs and the generators that emit those two netlists are
+in the SaltWorks repository, [github.com/jyh/saltworks](https://github.com/jyh/saltworks),
+under `SaltWorks/HDL/` and `SaltWorks/Silicon/`.
 
-It runs `docs/silicon-tools/manifest_check.sh` and **consumes its exit status**: if
-`source_files` is not exactly the transitive closure of `top_module`, nothing is
-copied. That gate exists because `info.yaml` said in its own comments that *nothing*
-checked this agreement — and a comment saying nothing checks this is a defect report
-addressed to nobody. It is checked now.
-
-`.github/workflows/`, `.devcontainer/`, `.vscode/` and `LICENSE` come from
-TinyTapeout's template repo verbatim and must not be hand-written: create the repo
-**from** the template, then run `assemble.sh` over it.
-
-## Layout receipts
-
-There are none yet, and none will be produced locally. `Flow/synth.sh` pins PDK
-revision `c6d73a35…`; TinyTapeout hardens against `8afc8346…`. Those two revisions
-are byte-identical in `lib/` and `verilog/` — so **cell areas, and therefore the
-synthesis numbers, do not depend on the choice** — but they differ in all 893
-`sky130_fd_sc_hd` files under `mag/`, `maglef/`, `gds/` and `spice/`, which is
-exactly what DRC and LVS consume. A local run would be a receipt for something that
-is not what ships. The venue is TinyTapeout's own CI.
-
-Reasoning in full: `docs/silicon-rungzero-layout-venue-0818.md` in the repo root.
-
-## The other submission
-
-`../TT/` is a **different** TinyTapeout project and is untouched by anything here.
-This directory exists precisely so that this one never borrows its manifest.
+`.devcontainer/`, `.vscode/`, `LICENSE` and the workflows other than `scrub.yml` come
+from TinyTapeout's template repository. `scrub.yml`, `scripts/` and `.githooks/` are
+this repository's own publication checks, added after submission.
