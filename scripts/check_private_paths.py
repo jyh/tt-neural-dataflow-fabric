@@ -642,7 +642,25 @@ def finding_lines(rows) -> list[str]:
     for ident, what, line in rows:
         out.append(f"  {str(ident)[:40]}  {what}")
         if line:
-            out.append(f"      {line[:110]}")
+            # ⛔ THE MATCHED TEXT IS NEVER PRINTED — council 2026-09-17 ⑲, desk PX.
+            #    These verdicts land in PUBLIC CI logs. Until this landed the line
+            #    was echoed as `line[:110]`, TRUNCATED AND NOT REDACTED, and it had
+            #    already fired 25 times across 4 public repos (salt · saltworks ·
+            #    saltbench · jas), 228 echoed lines, most recent the same day.
+            #    The LABEL line above carries identity and shape, which is what a
+            #    reader needs in order to act; the digest lets two findings be told
+            #    apart, and a maintainer confirm a fix, WITHOUT republishing them.
+            #    ⭐ IT ALSO CLOSES A SECOND HAZARD FOR FREE: a byte/character slice
+            #    of arbitrary text can emit a PARTIAL UTF-8 CHARACTER, which makes
+            #    the interactive grep refuse the WHOLE FILE and return a silent
+            #    false zero. Emitting no slice at all cannot do that.
+            #    ⭐ THE DIGEST IS `line_sha`, THE SAME KEY THE BASELINES AND PINS
+            #    ARE STORED UNDER — so the withheld line is not merely
+            #    distinguishable, it is LOOKUP-ABLE: an operator reads this
+            #    digest straight into a pin or a baseline row without ever
+            #    needing the text. A digest nobody can act on would have
+            #    satisfied the ruling and helped no one.
+            out.append(f"      text withheld — len={len(line)} line_sha={line_sha(line)}")
     return out
 
 
@@ -1353,13 +1371,13 @@ def _self_test_inner() -> int:
         rc, out = _tree_run([])
         if rc != 0:
             failures.append(f"tree_mode, MISSING baseline over a clean tree, must be rc 0 (got {rc}, {out[:80]!r})")
-        open(BASELINE, "w", encoding="utf-8").close()
+        open(BASELINE, "w", encoding="utf-8", newline="").close()
         rc, out = _tree_run(one)
         if rc != 1 or "TREE RATCHET" not in out or "NO BASELINE" in out:
             failures.append("tree_mode, EMPTY baseline and one finding, must red it as NEW, never as NO BASELINE "
                             f"(its remedy would accept the finding), rc 1 (got {rc}, {out[:80]!r})")
         two = one + [("other.md", "some shape", "another planted line")]
-        with open(BASELINE, "w", encoding="utf-8") as fh:
+        with open(BASELINE, "w", encoding="utf-8", newline="") as fh:
             fh.write("# a comment\n" + "".join(f"{f}\t{line_sha(l)}\t{w}\n" for f, w, l in two))
         rc, out = _tree_run(two)
         if rc != 0 or "0 NEW residue" not in out:
@@ -1369,6 +1387,29 @@ def _self_test_inner() -> int:
             rc, out = _tree_run(two + [("other.md", "some shape", line)])
             if rc != 1 or "TREE RATCHET: 1 " not in out:
                 failures.append(f"tree_mode, two ACCEPTED rows and {what}, must red that one, rc 1 (got {rc}, {out[:80]!r})")
+        # an accepted line REPLACED by another leaves its file's COUNT as it was, so a match that counts per file passes
+        rc, out = _tree_run([("planted.md", "some shape", "a swapped line"), two[1]])
+        if rc != 1 or "TREE RATCHET: 1 " not in out:
+            failures.append("tree_mode, an accepted line REPLACED by another in its file, must red the new one, "
+                            f"rc 1 (got {rc}, {out[:80]!r})")
+        # THREE rows, two of them in one file, and a new line in EACH file: both are counted, and the report names those
+        # two and no accepted one. The runs above read the count alone, and never had two new lines or two rows in a file.
+        three = two + [("planted.md", "some shape", "a second planted line")]
+        fresh = [("planted.md", "some shape", "a first new line"), ("other.md", "some shape", "a second new line")]
+        with open(BASELINE, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(f"{f}\t{line_sha(l)}\t{w}\n" for f, w, l in three))
+        rc, out = _tree_run(three + fresh)
+        if (rc != 1 or "TREE RATCHET: 2 " not in out or "\n".join(finding_lines(fresh)) not in out
+                or any(line_sha(l) in out for _, _, l in three)):
+            failures.append("tree_mode, three ACCEPTED rows and a new line in each file, must red the two new ones and "
+                            f"name no accepted one, rc 1 (got {rc}, {out[:80]!r})")
+        # and a baseline of exactly ONE row, the smallest that can be mistaken for a switch
+        with open(BASELINE, "w", encoding="utf-8", newline="") as fh:
+            fh.write(f"planted.md\t{line_sha(one[0][2])}\tsome shape\n")
+        rc, out = _tree_run(two)
+        if rc != 1 or "TREE RATCHET: 1 " not in out:
+            failures.append("tree_mode, ONE accepted row and a second finding, must red the second, "
+                            f"rc 1 (got {rc}, {out[:80]!r})")
     finally:
         globals()["BASELINE"], globals()["tree_findings"] = _saved_baseline, _saved_findings
         shutil.rmtree(_tb, ignore_errors=True)
@@ -1382,8 +1423,32 @@ def _self_test_inner() -> int:
         failures.append("finding_lines must carry the finding's identity")
     if not any("some shape" in l for l in named):
         failures.append("finding_lines must carry the finding's shape")
-    if not any("offending excerpt" in l for l in named):
-        failures.append("finding_lines must carry the line excerpt")
+    # ⛔ THE EXCERPT IS WITHHELD — council 2026-09-17 ⑲, desk PX: "the scrub gates
+    #    print a location + digest, never the matched text". These runs are PUBLIC
+    #    CI logs; the echo had already fired 25 times across 4 public repos, most
+    #    recently the day this landed. The LABEL line still carries identity and
+    #    shape, which is what a reader needs to act.
+    if any("offending excerpt" in l for l in named):
+        failures.append("finding_lines must NOT echo the matched text (council ⑲)")
+    # ⛔ AND A DIGEST THAT IS CONSTANT WOULD PASS THE ARM ABOVE WHILE BEING USELESS.
+    #    Both arms must DIFFER: the same text must digest the same, different text
+    #    must digest differently, or the field discriminates nothing.
+    if not any("line_sha=" in l for l in named):
+        failures.append("finding_lines must print a digest of the withheld text")
+    # ⭐ AND THE DIGEST MUST BE THE PIN KEY, not merely some hash: an operator
+    #    reads it straight into a baseline row. If these two ever diverge the
+    #    report becomes un-actionable while still looking redacted and correct.
+    if f"line_sha={line_sha('the offending excerpt')}" not in "\n".join(named):
+        failures.append("the printed digest must BE line_sha(), the pin key")
+    dig_a = finding_lines([("i", "w", "the offending excerpt")])[-1]
+    dig_b = finding_lines([("i", "w", "a DIFFERENT offending line")])[-1]
+    dig_a2 = finding_lines([("i", "w", "the offending excerpt")])[-1]
+    if dig_a == dig_b:
+        failures.append("two different excerpts must not produce the same digest")
+    if dig_a != dig_a2:
+        failures.append("the same excerpt must produce the same digest (stable)")
+    if "len=" not in dig_a:
+        failures.append("the digest line must carry the withheld text's length")
     if len(finding_lines([("x", "w", "")])) != 1:
         failures.append("an empty excerpt prints identity+shape alone, never a blank")
 
