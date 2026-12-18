@@ -55,6 +55,7 @@ WHAT THIS DELIBERATELY DOES NOT DO
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import pathlib
 import subprocess
@@ -76,6 +77,10 @@ FORBIDDEN = [
 # Attribution the scrub deliberately KEPT. Named here so a future reader does
 # not "tidy" it into the forbidden list.
 PRESERVED = "Co-Authored-By"
+
+# What a finding prints in place of the matched text. A CI log on a public
+# repository is public (desk PX).
+WITHHELD = "matched text withheld: this log is public"
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -139,24 +144,41 @@ def tracked_files() -> list[tuple[str, str]]:
             continue
         rows.append((rel, text))
     if missing:
-        print(f"FAIL: {len(missing)} tracked file(s) listed by git but absent under "
+        print(f"FAIL [gate {self_id()}]: {len(missing)} tracked file(s) listed by git but absent under "
               f"{ROOT}: {missing[:3]}{' ...' if len(missing) > 3 else ''}. The file list "
               "and the tree being scanned are not the same repository.")
         raise SystemExit(1)
     return rows
 
 
-def scan(rows: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
-    """(sha, what, line) for every violation found."""
+def scan(rows: list[tuple[str, str]]) -> list[tuple[str, str, int]]:
+    """(where, what, lineno) for every violation found: the 1-based line on
+    which the match begins.
+
+    NEVER the matched text (desk PX). A CI log on a public repository is
+    public, and a caller that never receives the text cannot republish it.
+    Three fields, because the callers unpack three."""
     bad = []
     for sha, body in rows:
         for pattern, what in FORBIDDEN:
             m = pattern.search(body)
             if m:
-                line = next((l for l in body.splitlines() if m.group(0)[:40] in l),
-                            m.group(0))
-                bad.append((sha, what, line.strip()))
+                # The trailer pattern's `^\s*` can take the line break before
+                # the key with it; the line is the one the key is on.
+                start = m.start() + len(m.group(0)) - len(m.group(0).lstrip())
+                bad.append((sha, what, body.count("\n", 0, start) + 1))
     return bad
+
+
+def self_id() -> str:
+    """This file's own content hash, printed in every verdict (desk ML, row D
+    census #10). The sibling gates name the bytes that printed each verdict;
+    this one did not, so a CI log could not say WHICH copy of it ran."""
+    try:
+        return hashlib.sha256(
+            pathlib.Path(__file__).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return "unreadable"
 
 
 # ---------------------------------------------------------------- the self-test's git environment
@@ -211,8 +233,10 @@ def _git_free_self_test(body):
         os.makedirs(victim)
         with open(os.path.join(victim, "precious.txt"), "w", encoding="utf-8") as fh:
             fh.write("the victim's one file\n")
+        # gc.auto / maintenance.auto OFF: a commit otherwise starts `git maintenance run --auto --detach`, whose
+        # objects/maintenance.lock can outlive the commit and be read by `before` (a false victim red, 2026-12-04).
         g = ["git", "-C", victim, "-c", "user.name=victim", "-c", "user.email=victim@example.invalid",
-             "-c", "commit.gpgsign=false"]
+             "-c", "commit.gpgsign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
         for a in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "the victim's only commit"]):
             r = subprocess.run(g + a, env=clean, capture_output=True)
             if r.returncode != 0:
@@ -324,14 +348,102 @@ def _self_test_inner() -> int:
     if any(rel == foreign for rel, _ in from_foreign):
         failures.append("a foreign repo's file list leaked into the scan")
 
+    # THE SELF-ID. A verdict that does not name its instrument cannot be tied
+    # to a copy; the id must be a real content hash, never the fallback.
+    if not re.fullmatch(r"[0-9a-f]{16}", self_id()):
+        failures.append("self_id() must be this file's 16-hex content hash")
+
+    # 6. A FINDING NAMES ITS SITE AND LINE AND NEVER ITS TEXT (desk PX). A CI
+    #    log on this repository is public. The scan returns a line number in
+    #    place of the text, and main() prints the site, the kind and the line.
+    #    Driven through main(). The arm rebinds ROOT and sys.argv, and their
+    #    restore is ASSERTED, because the pre-push hook imports this module.
+    root_before, argv_before = ROOT, list(sys.argv)
+    failures.extend(_withholds_arm())
+    if ROOT != root_before or sys.argv != argv_before:
+        failures.append("arm 6 did not restore ROOT and sys.argv")
+
     for f in failures:
         print(f"SELF-TEST FAIL: {f}")
     if failures:
         return 1
-    print("check_commit_trailers SELF-TEST: OK "
+    print(f"check_commit_trailers SELF-TEST [gate {self_id()}]: OK "
           "(empty scan fatal proven FIRST, both forbidden shapes caught, "
-          f"{PRESERVED} preserved, self-describing message safe, cwd-independent)")
+          f"{PRESERVED} preserved, self-describing message safe, cwd-independent, "
+          "findings give their site and line and never their text)")
     return 0
+
+
+def _withholds_arm() -> list[str]:
+    """Arm 6. The scan first: its third field is a line number and no field
+    carries the text. Then main() against two scratch repos, one with a session
+    trailer in a commit message and one with a session URL in a tracked file.
+    A planted payload must not reach the output; the sha or path, the kind
+    and the line must.
+
+    The trailer carries a URL, as the harness writes it. The trailer pattern
+    alone matches only the key, so it is the URL beside it that carries the
+    text.
+    """
+    import contextlib
+    import io
+    import tempfile
+    global ROOT
+    found = []
+    secret = "zz_withheld_" + "payload"
+    url = "https://" + _HOST.replace(chr(92), "") + "/code/" + secret
+    trailer = f"subject\n\n{_SESSION_KEY}: {url}\n"
+
+    rows = scan([("w", trailer)])
+    if len(rows) != 2 or any(r[2] != 3 for r in rows):
+        found.append(f"arm 6: scan must return line 3 for both findings, got "
+                     f"{[r[2] if isinstance(r[2], int) else type(r[2]).__name__ for r in rows]}")
+    if any(secret in str(field) for r in rows for field in r):
+        found.append("arm 6: scan returned the matched text")
+
+    cases = [  # (name, files, message, site, line)
+        ("a trailer in a message", {"a.txt": "clean\n"}, trailer, None, 3),
+        # The path is nested and longer than twelve characters, so a print
+        # that shortened it (to the sha's width, or to its basename) is caught.
+        ("a URL in a file", {"sub/planted-path-longer-than-twelve.txt": url + "\n"}, "clean", "sub/planted-path-longer-than-twelve.txt", 1),
+    ]
+    saved_root, saved_argv = ROOT, sys.argv
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, (name, files, message, site, lineno) in enumerate(cases):
+                repo = pathlib.Path(tmp, str(i))
+                repo.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+                for rel, text in files.items():
+                    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+                subprocess.run(["git", "add", "--", *files], cwd=repo, check=True)
+                subprocess.run(["git", "-c", "user.email=self@test", "-c", "user.name=self",
+                                "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify",
+                                "-m", message], cwd=repo, check=True)
+                head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                                      capture_output=True, text=True, encoding="utf-8",
+                                      check=True).stdout.strip()
+                ROOT = repo
+                sys.argv = [saved_argv[0]]
+                said = io.StringIO()
+                with contextlib.redirect_stdout(said):
+                    try:
+                        rc = main()
+                    except SystemExit as e:
+                        rc = e.code
+                out = said.getvalue()
+                if rc != 1:
+                    found.append(f"arm 6, {name}: exit {rc}, want 1")
+                if secret in out:
+                    found.append(f"arm 6, {name}: the matched text reached the output")
+                if f"  {site or head[:12]}  " not in out:
+                    found.append(f"arm 6, {name}: the finding does not name its site")
+                if f"(line {lineno}; {WITHHELD})" not in out:
+                    found.append(f"arm 6, {name}: the finding does not give line {lineno}")
+    finally:
+        ROOT, sys.argv = saved_root, saved_argv
+    return found
 
 
 def _is_empty_scan_fatal(rows) -> bool:
@@ -364,7 +476,7 @@ def main() -> int:
         return self_test()
 
     if is_shallow():
-        print("FAIL: this is a SHALLOW clone, so history is not all here and a "
+        print(f"FAIL [gate {self_id()}]: this is a SHALLOW clone, so history is not all here and a "
               "clean result would be meaningless.\n"
               "      A history gate on a one-commit checkout scans one commit "
               "and reports success.\n"
@@ -374,25 +486,25 @@ def main() -> int:
     try:
         rows = commit_messages(args.range)
     except subprocess.CalledProcessError as e:
-        print(f"FAIL: could not read history for '{args.range}': {e}")
+        print(f"FAIL [gate {self_id()}]: could not read history for '{args.range}': {e}")
         return 1
 
     # FAIL CLOSED: nothing scanned is not the same as nothing wrong.
     if _is_empty_scan_fatal(rows):
-        print(f"FAIL: scanned ZERO commits for '{args.range}'. An empty scan is "
+        print(f"FAIL [gate {self_id()}]: scanned ZERO commits for '{args.range}'. An empty scan is "
               f"not a clean scan — this gate refuses to report success on it.")
         return 1
 
     bad = scan(rows)
     if bad:
-        print(f"FAIL: {len(bad)} commit message(s) carry a forbidden trailer.\n")
+        print(f"FAIL [gate {self_id()}]: {len(bad)} commit message(s) carry a forbidden trailer.\n")
         print("This repository's public history was rewritten on 2026-07-22 to")
         print("remove exactly this. A commit that reaches a published branch")
         print("cannot be edited without breaking every clone, so this must be")
         print("fixed BEFORE the merge, by rewriting the offending messages.\n")
-        for sha, what, line in bad:
-            print(f"  {sha[:12]}  {what}")
-            print(f"      {line[:100]}")
+        # The site and the line, never the text (desk PX).
+        for sha, what, lineno in bad:
+            print(f"  {sha[:12]}  {what}  (line {lineno}; {WITHHELD})")
         print(f"\nTo repair an unpushed range:  git rebase -i --exec "
               f"'git commit --amend --no-edit' <base>")
         print("For a pushed feature branch, rewrite and force-push THAT branch "
@@ -406,20 +518,19 @@ def main() -> int:
     # test data, and caught it BY EYE.
     files = tracked_files()
     if not files:
-        print("FAIL: scanned ZERO tracked files. An empty scan is a failure, "
+        print(f"FAIL [gate {self_id()}]: scanned ZERO tracked files. An empty scan is a failure, "
               "not a pass — the ls-files call or the decode filter has drifted.")
         return 1
     bad_files = scan(files)
     if bad_files:
-        print(f"FAIL: {len(bad_files)} tracked file(s) carry a forbidden string.\n")
+        print(f"FAIL [gate {self_id()}]: {len(bad_files)} tracked file(s) carry a forbidden string.\n")
         print("Unlike a commit message this is trivially fixable — edit the file")
         print("— but only BEFORE it is pushed. This repository is public.\n")
-        for path, what, line in bad_files:
-            print(f"  {path}  {what}")
-            print(f"      {line[:100]}")
+        for path, what, lineno in bad_files:
+            print(f"  {path}  {what}  (line {lineno}; {WITHHELD})")
         return 1
 
-    print(f"check_commit_trailers: OK ({len(rows)} commit messages and "
+    print(f"check_commit_trailers [gate {self_id()}]: OK ({len(rows)} commit messages and "
           f"{len(files)} tracked files scanned, 0 forbidden strings; "
           f"{PRESERVED} attribution untouched)")
     return 0

@@ -89,8 +89,7 @@ def scan_description(number, title: str, body: str):
 
 def scan_session(number, title: str, body: str):
     """Chat-session trailers and URLs in one PR's forge-side prose, via the
-    commit-trailer gate's FORBIDDEN list. Imported, never re-typed. The third
-    field is the matched LINE here: print rows only by session_finding_lines."""
+    commit-trailer gate's FORBIDDEN list. Imported, never re-typed."""
     rows = [(f"PR #{number} TITLE", title or ""),
             (f"PR #{number} BODY", body or "")]
     return trailers.scan(rows)
@@ -242,8 +241,7 @@ def open_mode(repo: str) -> int:
     if bad:
         print(f"FAIL [pr-gate {self_id()}]: {len(bad)} private-record path(s) in "
               f"OPEN PR descriptions — the forge-side prose, not any git object.\n")
-        # the line itself is withheld: it can carry a session URL beside the path, and this log is public
-        print("\n".join(gate.finding_lines([(where, what, "") for where, what, _line in bad])))
+        print("\n".join(gate.finding_lines(bad)))
         print("\nA PR description is EDITABLE: rewrite the reference as a ROLE or a")
         print("bare filename directly on the forge. No push required.")
     if sess:
