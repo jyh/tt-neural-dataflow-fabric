@@ -37,6 +37,19 @@ name: Scrub
 on:
   push:
   workflow_dispatch:
+  # THE FORGE-PROSE ARM READS THE PRs THAT ARE OPEN WHEN IT RUNS. With push as the
+  #   only trigger, a PR opened, or a title or body edited, after the last push was
+  #   not read until some later push, while its page showed a green from the earlier
+  #   run -- and a PR merged first was never read at all (#21 and #22: their branch
+  #   runs read PR #5 alone). `opened` reads the new PR; `edited` reads a saved edit,
+  #   so fixing a red is itself the event that clears it. `types:` REPLACES the
+  #   Actions defaults, so all four are named.
+  #   `check_pr_descriptions.py` READS THIS LIST to choose the remedy it prints, and
+  #   its self-test reds if one of the four is dropped.
+  # `push` STAYS: a push to the BASE fires no run for the PRs that target it, and the
+  #   arm re-reads every open PR on each push for that reason.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -225,7 +238,7 @@ jobs:
     # the PUSH workflow, re-reads EVERY open PR each time anything lands, and
     # reports REF-vs-RUN -- which object each verdict is about -- instead of
     # trusting status. The event payload is deliberately never read: a guard
-    # is scoped by its event set, and this workflow has two trigger kinds.
+    # is scoped by its event set, and this workflow has three trigger kinds.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
