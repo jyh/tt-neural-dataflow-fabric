@@ -246,6 +246,48 @@ for mode in loop symref; do
   [ "$mode" = symref ] && git -C "$W" symbolic-ref --delete refs/remotes/origin/HEAD
 done
 
+# ── ARM 3c ── a clean force-push that REWINDS the ref (paris's LOW-1 on #36; ARM 3b in saltbench, salt, jas, saltworks and libmojave).
+#   The old remote tip still EXISTS in this clone, so an existence test picks `<old tip>..<new tip>`, which is EMPTY, and the gate
+#   refuses clean content ("scanned ZERO commits"). An ancestry test sees that the old tip is not an ancestor and falls through.
+#   3c-main rewinds the default branch (nothing is new to origin); 3c-branch rewinds a branch that keeps one commit of its own;
+#   3c-leak is their control: a branch rewound and then given a leaking commit is still read, and refused.
+note "ARM 3c-main  clean force-push that rewinds main                expect 0"
+commit_file rewind.txt "a line pushed and then rewound away" "clean: a commit the next push rewinds"
+run_push 0 green-pre-rewind origin main
+git -C "$W" reset -q --hard "$GOOD"
+run_push 0 green-rewind-main -f origin main
+expect_out green-rewind-main "adds NO commit that origin does not already have"
+[ "$(remote_tip main)" = "$GOOD" ] || bad "green-rewind-main: the remote ref is not at the earlier tip"
+# Whatever happened above, the arms below start from the remote at the earlier tip.
+git -C "$REMOTE" update-ref refs/heads/main "$GOOD"
+git -C "$W" fetch -q origin
+note "ARM 3c-branch  clean force-push that rewinds a branch          expect 0"
+git -C "$W" checkout -q -b rewound
+commit_file rw1.txt "nothing wrong with this line" "rewound: the commit that stays"
+RWKEEP=$(git -C "$W" rev-parse HEAD)
+commit_file rw2.txt "nothing wrong with this line either" "rewound: the commit that goes"
+run_push 0 green-rewound-new origin rewound
+git -C "$W" reset -q --hard "$RWKEEP"
+run_push 0 green-rewind-branch -f origin rewound
+expect_out green-rewind-branch "merge-base with refs/remotes/origin/"
+[ "$(remote_tip rewound)" = "$RWKEEP" ] || bad "green-rewind-branch: the remote ref is not at the earlier tip"
+git -C "$REMOTE" update-ref refs/heads/rewound "$RWKEEP"
+note "ARM 3c-leak  a rewound branch with a new leak on top           expect 1"
+commit_file rw3.txt "nothing wrong with this line" "rewound: pushed, then replaced"
+run_push 0 green-rewound-next origin rewound
+RWTIP=$(remote_tip rewound)
+git -C "$W" reset -q --hard "$RWKEEP"
+commit_file rwleak.txt "the record is at $PRIVATE_PATH" "rewound: a leak in the replacement"
+run_push 1 red-rewound-leak -f origin rewound
+expect_out red-rewound-leak "private-record path"
+if [ "$(remote_tip rewound)" = "$RWTIP" ]; then
+  printf '       +   red-rewound-leak: the remote ref did NOT move\n'
+else
+  bad "red-rewound-leak: THE REMOTE REF MOVED"
+fi
+git -C "$W" checkout -q main
+git -C "$W" branch -q -D rewound
+
 
 # ── ARM 4 ── a private-record path in a COMMIT MESSAGE.
 note "ARM 4  private path in a commit MESSAGE                       expect 1"

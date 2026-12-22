@@ -104,11 +104,16 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   RANGE=
   WHY=
   if [ -n "${remote_sha:-}" ] && [ "$remote_sha" != "$ZERO" ] \
-     && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
-    # A remote sha must be REACHABLE, not merely non-empty: after a history
-    # rewrite the remote tip names commits this clone no longer has, and
-    # `<dead-sha>..HEAD` makes git exit 128 -- a spurious refusal on clean
-    # content. The CI gates learned this the expensive way; it is carried here.
+     && [ "$remote_sha" != "$local_sha" ] \
+     && git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+    # A remote sha must be an ANCESTOR of what is pushed, not merely non-empty:
+    # after a history rewrite the remote tip names commits this clone no longer
+    # has, and `<dead-sha>..HEAD` makes git exit 128 -- a spurious refusal on
+    # clean content. The CI gates learned this the expensive way; it is carried here.
+    # EXISTENCE WAS NOT ENOUGH: on a force-push that REWINDS the ref the old tip is
+    # still here, `remote..local` is EMPTY, and the gate refuses "scanned ZERO
+    # commits" (prove_pre_push.sh ARM 3c; the arm of saltbench, salt, jas,
+    # saltworks and libmojave). A rewritten ref is read like a new one, below.
     RANGE="${remote_sha}..${local_sha}"
     WHY="delta against the remote tip"
   else
@@ -117,7 +122,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     [ -n "$DEF" ] && MB=$(git merge-base "$DEF" "$local_sha" 2>/dev/null)
     if [ -n "${MB:-}" ] && [ "$MB" != "$(git rev-parse "$local_sha")" ]; then
       RANGE="${MB}..${local_sha}"
-      WHY="ref new to origin (or its tip unreachable): merge-base with $DEF"
+      WHY="ref new to origin (or rewritten): merge-base with $DEF"
     else
       # The merge-base arm degenerates when the pushed ref IS the default
       # branch's tip, or is an ancestor of it. Bound the new commits directly.
