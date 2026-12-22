@@ -83,7 +83,7 @@ signed-off gate netlist (saltworks'
 `SaltWorks/Silicon/Formal/refine_w5/run_w5.sh`).
 The signed accumulation is proved
 for the drive schedule the design specifies. **The sequencer that produces that
-schedule, the pin wrapper, and the fabric glue are hand-written RTL and are not part
+schedule, the pin wrapper, and the fabric glue are agent-written RTL and are not part
 of either proof.** **The RISC-V core is not part of either proof, and it was
 not verified before tapeout** — see the erratum below; its addendum names the theorem that
 came later. A layout of this composition measures area, timing, DRC, LVS and
@@ -144,7 +144,7 @@ SaltWorks repository (`docs/silicon-step0-core32-conformance-1004.md`).
 ### Addendum (2026-12-21)
 
 The erratum above was true on its date and is kept as written. Since 2026-10-06, after
-submission, a Lean theorem does relate a model of the core to the fabricated design:
+submission, there is a Lean theorem about a model of the core:
 `core32bus_refinesE`, in saltworks' `SaltWorks/Silicon/Refine/Main.lean`. For the 31 in-scope
 instructions, with `sof` held low, it says that the machine's pins and architectural state match
 RV32I with the defects above written in: `SRA` and `SRAI` shift logically, and `LW` returns the
