@@ -83,8 +83,9 @@ signed-off gate netlist (saltworks'
 The signed accumulation is proved
 for the drive schedule the design specifies. **The sequencer that produces that
 schedule, the pin wrapper, and the fabric glue are hand-written RTL and are not part
-of either proof.** **The RISC-V core is not covered by any proof either** — see the
-erratum below. A layout of this composition measures area, timing, DRC, LVS and
+of either proof.** **The RISC-V core is not part of either proof, and it was
+not verified before tapeout** — see the erratum below; its addendum names the theorem that
+came later. A layout of this composition measures area, timing, DRC, LVS and
 antenna — it is not a functional demo and not a proof of the whole.
 
 ## Erratum — the RISC-V core: SRA, SRAI and LW do not conform (2026-10-05)
@@ -139,6 +140,19 @@ option that avoids them, so compiled code for this core must be rewritten after 
 The conformance record, the bench and the workaround measurement are published in the
 SaltWorks repository (`docs/silicon-step0-core32-conformance-1004.md`).
 
+### Addendum (2026-12-21)
+
+The erratum above was true on its date and is kept as written. Since 2026-10-06, after
+submission, a Lean theorem does relate a model of the core to the fabricated design:
+`core32bus_refinesE`, in saltworks' `SaltWorks/Silicon/Refine/Main.lean`. For the 31 in-scope
+instructions, with `sof` held low, it says that the machine's pins and architectural state match
+RV32I with the defects above written in: `SRA` and `SRAI` shift logically, and `LW` returns the
+word of the previous load. Its subject is a Lean transcription of the core and its bus adapter.
+Two SAT checks tie that transcription to the RTL at `01e19f7`, and that RTL to the signed-off
+netlist. They trust the tools they use, and neither reaches the layout; the SaltWorks README
+gives the scope. The theorem repairs nothing on the chip, and the core was still not verified
+before tapeout.
+
 ## How to test
 
 **Reset, then frame.** Hold `rst_n` low, release it, then pulse `sof` on
@@ -177,14 +191,18 @@ order walks the core through its loop.
 and `clock_hz` in the manifest are separate fields in separate files and nothing in
 either tool checks that they agree — they are kept equal by hand and by review.
 
-⛔ **THERE IS NO COCOTB BENCH IN THIS PROJECT YET, AND THIS SECTION DOES NOT PRETEND
-OTHERWISE — but it is no longer BLOCKED, only unwritten.** It was blocked while the
-top was unruled: a testbench binds `PROJECT_SOURCES`, which must agree with
-`source_files`, which follows `top_module`, so a bench written against the wrong top
-is wasted twice. **The ladder is now ruled, so the target is named and the bench is
-buildable.** The manifest's source list is machine-checked against the RTL closure by
-`docs/silicon-tools/manifest_check.sh`, and `assemble.sh` REFUSES to build a
-submission tree while `test/` is missing — so this gap cannot ship unnoticed.
+**The cocotb bench is in `test/`.** `test/test.py` has four tests, bound to the shipped top
+`tt_um_saltworks_ndf_c32`. They check that `uio_oe` holds its constant, that the phase pins
+`uio_out[1:0]` change, that those pins read 0 or 1 just after one early `sof` pulse, and that
+`uo_out` changes. CI runs them on the RTL (the `test` workflow) and on the gate-level netlist of
+the same run's layout (`gl_test` in the `gds` workflow). They are smoke tests: they do not model
+a memory host, do not check an address or a result, and do not test `LW` or `SW` end to end. The
+manifest's source list is machine-checked against the RTL
+closure by saltworks' `docs/silicon-tools/manifest_check.sh`.
+
+*Corrected 2026-12-21: this section said that the project had no cocotb bench. The sentence was
+wrong when it was written, since the commit that added it (`5e7d73b`) also carries the bench. The
+copy of this page submitted at `01e19f7` still has it.*
 
 ## Known limitation — one result per frame, and it is a design decision not a bug
 
