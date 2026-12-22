@@ -246,9 +246,9 @@ for mode in loop symref; do
   [ "$mode" = symref ] && git -C "$W" symbolic-ref --delete refs/remotes/origin/HEAD
 done
 
-# ── ARM 3c ── a clean force-push that REWINDS the ref (paris's LOW-1 on #36; ARM 3b in saltbench, salt, jas, saltworks and libmojave).
+# ── ARM 3c ── a clean force-push that REWINDS the ref (paris's LOW-1 on #36).
 #   The old remote tip still EXISTS in this clone, so an existence test picks `<old tip>..<new tip>`, which is EMPTY, and the gate
-#   refuses clean content ("scanned ZERO commits"). An ancestry test sees that the old tip is not an ancestor and falls through.
+#   refuses clean content ("scanned ZERO commits"). The hook takes that range only when it holds a commit, and falls through if not.
 #   3c-main rewinds the default branch (nothing is new to origin); 3c-branch rewinds a branch that keeps one commit of its own;
 #   3c-leak is their control: a branch rewound and then given a leaking commit is still read, and refused.
 note "ARM 3c-main  clean force-push that rewinds main                expect 0"
@@ -288,6 +288,55 @@ fi
 git -C "$W" checkout -q main
 git -C "$W" branch -q -D rewound
 
+# ── ARM 3d ── a REWRITTEN ref whose old tip is still here is read over `old..new`, files and messages, not like a new ref. An ANCESTRY
+#   test in the hook's first arm passes ARM 3c and lets all three of these reach the remote (driven, 2026-12-22): 3d-root has no
+#   merge-base, so only its messages were read; 3d-stale takes its merge-base from this clone's OLD copy of main, which holds the
+#   purged commit; 3d-tag names a blob, so `rev-list` fails and the hook said "adds NO commit". 3d-tag-new is the same object, a new tag.
+note "ARM 3d-root  a branch rewritten from the root, a leak in a FILE expect 1"
+git -C "$W" checkout -q -b rooted
+commit_file root1.txt "nothing wrong with this line" "rooted: the branch before the rewrite"
+run_push 0 green-rooted-new origin rooted
+ROOTTIP=$(remote_tip rooted)
+git -C "$W" checkout -q --orphan rooted-again
+commit_file leak3d.txt "the record is at $PRIVATE_PATH" "rooted: rewritten from the root"
+run_push 1 red-rooted-leak -f origin rooted-again:rooted
+expect_out red-rooted-leak "private-record path"
+[ -n "$ROOTTIP" ] && [ "$(remote_tip rooted)" = "$ROOTTIP" ] || bad "red-rooted-leak: THE REMOTE REF MOVED"
+git -C "$W" checkout -q main
+git -C "$W" branch -q -D rooted rooted-again
+
+note "ARM 3d-stale  a branch rebased on a main that was purged       expect 1"
+git -C "$W" checkout -q -b stale
+commit_file stale1.txt "nothing wrong with this line" "stale: cut before the leak"
+run_push 0 green-stale-new origin stale
+STALETIP=$(remote_tip stale)
+git -C "$W" checkout -q main
+commit_file leak3d-main.txt "nothing wrong with this line" "see $PRIVATE_PATH for the note"
+run_push 0 leak-reaches-main --no-verify origin main
+git -C "$REMOTE" update-ref refs/heads/main "$GOOD"   # the purge; this clone does not fetch
+git -C "$W" checkout -q stale
+git -C "$W" rebase -q main || bad "red-stale-rebase: the fixture's rebase failed"
+run_push 1 red-stale-rebase -f origin stale
+expect_out red-stale-rebase "private-record path"
+[ -n "$STALETIP" ] && [ "$(remote_tip stale)" = "$STALETIP" ] || bad "red-stale-rebase: THE REMOTE REF MOVED"
+git -C "$W" checkout -q main
+git -C "$W" branch -q -D stale
+git -C "$W" reset -q --hard "$GOOD"
+git -C "$W" fetch -q origin
+
+note "ARM 3d-tag  a tag moved to a blob, and a new tag of a blob     expect 1"
+git -C "$W" tag moved3d
+run_push 0 green-light-tag origin refs/tags/moved3d
+BLOB3D=$(printf 'a blob that only a tag names: %s\n' "$PRIVATE_PATH" | git -C "$W" hash-object -w --stdin)
+git -C "$W" update-ref refs/tags/moved3d "$BLOB3D"
+git -C "$W" update-ref refs/tags/new3d "$BLOB3D"
+run_push 1 red-tag-to-blob -f origin refs/tags/moved3d
+expect_out red-tag-to-blob "does not name a commit"
+run_push 1 red-new-blob-tag origin refs/tags/new3d
+expect_out red-new-blob-tag "does not name a commit"
+if git -C "$REMOTE" cat-file -e "$BLOB3D" 2>/dev/null; then bad "red-tag-to-blob: THE BLOB REACHED THE REMOTE"
+else printf '       +   red-tag-to-blob, red-new-blob-tag: the blob did NOT reach the remote\n'; fi
+git -C "$W" tag -d moved3d new3d >/dev/null
 
 # ── ARM 4 ── a private-record path in a COMMIT MESSAGE.
 note "ARM 4  private path in a commit MESSAGE                       expect 1"
@@ -366,8 +415,8 @@ git -C "$W" checkout -q main
 
 note ""
 if [ "$fail" -eq 0 ]; then
-  note "prove_pre_push: PASS -- 3 clean pushes each SUCCEED and print a receipt"
-  note "  naming the range; 3 distinct leak shapes (message path, added-line path,"
+  note "prove_pre_push: PASS -- each clean push SUCCEEDS and prints its receipt,"
+  note "  a clean rewind among them; 3 distinct leak shapes (message path, added-line path,"
   note "  session trailer) are each REFUSED with the remote ref unmoved; a delete"
   note "  is allowed; and the mutation control lands the same commit with the hook"
   note "  bypassed, so the refusals are attributable to the hook."
