@@ -218,8 +218,34 @@ note "ARM 3  clean push of a brand-new branch (merge-base arm)      expect 0"
 git -C "$W" checkout -q -b feature
 commit_file feat.txt "another seat's bank carries the superseded value" "feature: role-wording only"
 run_push 0 green-new-branch origin feature
-expect_out green-new-branch "merge-base with origin/"
+expect_out green-new-branch "merge-base with refs/remotes/origin/"
 git -C "$W" checkout -q main
+
+# ── ARM 3b ── row 292 (saltbench #534): a TAG NAMED origin/main on a new branch's FIRST commit. The hook's
+#   default_remote_branch's fallback loop named the bare "origin/main", so the tag outranked refs/remotes/origin/main, the merge-base was
+#   that first commit, and the commit, carrying a private path, was never scanned (3b-loop: exit 0 at the base hook, the branch landed).
+#   3b-symref, with origin/HEAD set, passed at the base too: `symbolic-ref --short` disambiguates against the tag and hands back
+#   "remotes/origin/main" (measured, git 2.48.1), so that arm is a REGRESSION PIN for the symref path, not a member of the defect.
+for mode in loop symref; do
+  note "ARM 3b-$mode  a tag named origin/main on a new branch's first commit  expect 1"
+  [ "$mode" = symref ] && git -C "$W" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  git -C "$W" checkout -q -b "decoy-$mode"
+  commit_file "leak3b-$mode.txt" "the record is at $PRIVATE_PATH" "decoy-$mode: the first commit"
+  git -C "$W" tag origin/main
+  commit_file "clean3b-$mode.txt" "nothing wrong with this line" "decoy-$mode: a clean second commit"
+  run_push 1 "red-decoy-$mode" origin "decoy-$mode"
+  expect_out "red-decoy-$mode" "private-record path"
+  if [ -z "$(remote_tip "decoy-$mode")" ]; then
+    printf '       +   red-decoy-%s: the branch did NOT reach the remote\n' "$mode"
+  else
+    bad "red-decoy-$mode: THE BRANCH REACHED THE REMOTE"
+  fi
+  git -C "$W" tag -d origin/main >/dev/null
+  git -C "$W" checkout -q main
+  git -C "$W" branch -q -D "decoy-$mode"
+  [ "$mode" = symref ] && git -C "$W" symbolic-ref --delete refs/remotes/origin/HEAD
+done
+
 
 # ── ARM 4 ── a private-record path in a COMMIT MESSAGE.
 note "ARM 4  private path in a commit MESSAGE                       expect 1"

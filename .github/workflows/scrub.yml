@@ -95,11 +95,50 @@ jobs:
           # history is neither the "new branch" case nor the ordinary case, and
           # the old two-branch test had nowhere to put it.
           DEF="${{ github.event.repository.default_branch }}"
-          if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
-             && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+          # ⛔⛔ ANCESTRY, NOT EXISTENCE — row ML finding #6, closed 2026-09-16.
+          #   `git cat-file -e BEFORE` asks whether the object EXISTS. The question is whether
+          #   it is an ANCESTOR of HEAD, and the two come apart on a REWIND: move a branch back
+          #   to an ancestor while its old tip survives on another fetched ref and BEFORE still
+          #   resolves, so `BEFORE..HEAD` is EMPTY and the gate's fail-closed fires on CLEAN
+          #   content. The `!= HEAD` half closes the no-op push, a SECOND empty-range case.
+          #   FAIL-CLOSED both ways, so this was never a leak — it was a spurious red, and a
+          #   gate whose only red is false teaches its reader to skip the red.
+          #   ⭐ Driven red-first in a scratch repo before this edit, five arms: ordinary push
+          #   AGREES (range:1), all-zeros and an unreachable sha AGREE (fallback), and the two
+          #   that differ are exactly REWIND and NO-OP — both old=empty-range, new=fallback.
+          #   ⚠️ I predicted ONE differing arm and the matrix returned TWO; the no-op case is
+          #   the `!= HEAD` clause earning its place, and I had not reasoned about it.
+          #   Reference implementation: jas `scripts/pick_scan_range.sh:42`, whose own comment
+          #   records that a mutant DELETING a redundant `cat-file -e` SURVIVED — `--is-ancestor`
+          #   already subsumes existence, so testing both is dead code. This follows that.
+          # row 329: THE NEW TIP IS ALREADY ON THE DEFAULT BRANCH (a branch fast-forwarded along it, or cut at one of its commits). The
+          #   push adds no commit: the default branch's own run read them when they landed, and scanning them again refused a clean branch
+          #   for residue the mainline's ratchets accept. Never for the default branch itself, nor when the run names no ref: those are read.
+          if [ "${GITHUB_REF:-refs/heads/$DEF}" != "refs/heads/$DEF" ] \
+             && git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEF" 2>/dev/null; then
+            RANGE=none
+            echo "this push adds no commit: its tip is on origin/$DEF already. No range to scan."
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+             && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null \
+             && [ "$BEFORE" != "$(git rev-parse HEAD)" ]; then
             RANGE="$BEFORE..HEAD"
-            echo "push delta: $RANGE"
-          elif MB=$(git merge-base "origin/$DEF" HEAD 2>/dev/null) && [ -n "$MB" ] \
+            # ⛔ A PUSH THAT MERGES THE DEFAULT BRANCH IN (row 280, saltbench #270 2026-12-20): BEFORE..HEAD then holds the mainline's
+            #   own commits, scanned when they landed, and saltbench's delta gate re-flagged lines the mainline's ratchets accept (1,132
+            #   commits, three accepted October lines). When the merge-base with origin/$DEF is NOT under the before-sha, this push
+            #   brought the mainline in, and what is new is what the branch adds over it. Driven: scripts/push_range_test.py.
+            #   row 289 (kent's read of saltbench #532): the REMOTE-TRACKING ref by its full name. "origin/$DEF" is outranked by a tag or local head
+            #   of that name, and a tag on the push's first new commit then hid it from this gate (push_range_test.py).
+            if MB=$(git merge-base "refs/remotes/origin/$DEF" HEAD 2>/dev/null) && [ -n "$MB" ] \
+               && [ "$MB" != "$(git rev-parse HEAD)" ] \
+               && ! git merge-base --is-ancestor "$MB" "$BEFORE" 2>/dev/null; then
+              RANGE="$MB..HEAD"
+              echo "push delta brought origin/$DEF in ($MB is not under the before-sha): what this branch adds over it -> $RANGE"
+            else
+              echo "push delta: $RANGE"
+            fi
+          # row 289 F1 (kent's read of saltbench #533): this arm (a before-sha that is zeros, unreachable, or empty on a pull_request run) names
+          #   the remote-tracking ref in full too; "origin/$DEF" let a tag or local head of that name choose the merge-base here.
+          elif MB=$(git merge-base "refs/remotes/origin/$DEF" HEAD 2>/dev/null) && [ -n "$MB" ] \
                && [ "$MB" != "$(git rev-parse HEAD)" ]; then
             RANGE="$MB..HEAD"
             echo "before-sha absent or unreachable: merge-base with origin/$DEF -> $RANGE"
@@ -121,8 +160,10 @@ jobs:
             echo "      no usable merge-base, no parent commit). Refusing to guess."
             exit 1
           fi
-          echo "scanning $RANGE"
-          python scripts/check_commit_trailers.py --range "$RANGE"
+          if [ "$RANGE" != none ]; then
+            echo "scanning $RANGE"
+            python scripts/check_commit_trailers.py --range "$RANGE"
+          fi
 
       - name: FULL HISTORY — this repo has no accepted residue, so the rule is "NONE, ever"
         run: |
@@ -156,6 +197,11 @@ jobs:
       # role-worded message must pass it, and the fixtures are the real
       # post-ruling instances rather than invented shapes.
       - run: python scripts/check_private_paths.py --self-test
+      # The range the two "scan the pushed delta" steps compute, driven on scratch repos from those steps' own bytes (row 280):
+      #   every push shape in its case list, among them an old branch that merges the default branch in and a ref NAMED origin/main
+      #   that must not choose the range, and the two steps must agree.
+      - name: drive the pushed-delta range (scripts/push_range_test.py)
+        run: python scripts/push_range_test.py
       - name: scan the pushed delta
         env:
           BEFORE: ${{ github.event.before }}
@@ -173,11 +219,40 @@ jobs:
           # answers on an existing branch. Both paths are now driven as controls
           # before shipping, clean AND dirty.
           DEF="${{ github.event.repository.default_branch }}"
-          if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
-             && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+          # ⛔ ANCESTRY, NOT EXISTENCE — row ML finding #6. The full reasoning, the five-arm
+          #   red-first matrix and the reference implementation are on the FIRST copy of this
+          #   test in this file (the `trailers` job above); this is the same guard, and the two
+          #   must move together. ⚠️ Kept SHORT deliberately: a 17-line rationale duplicated at
+          #   two sites is the two-hand-maintained-copies hazard this very file's siblings keep
+          #   paying for (desk PC) — one statement of the WHY, one pointer to it.
+          # row 329: THE NEW TIP IS ALREADY ON THE DEFAULT BRANCH (a branch fast-forwarded along it, or cut at one of its commits). The
+          #   push adds no commit: the default branch's own run read them when they landed, and scanning them again refused a clean branch
+          #   for residue the mainline's ratchets accept. Never for the default branch itself, nor when the run names no ref: those are read.
+          if [ "${GITHUB_REF:-refs/heads/$DEF}" != "refs/heads/$DEF" ] \
+             && git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEF" 2>/dev/null; then
+            RANGE=none
+            echo "this push adds no commit: its tip is on origin/$DEF already. No range to scan."
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+             && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null \
+             && [ "$BEFORE" != "$(git rev-parse HEAD)" ]; then
             RANGE="$BEFORE..HEAD"
-            echo "push delta: $RANGE"
-          elif MB=$(git merge-base "origin/$DEF" HEAD 2>/dev/null) && [ -n "$MB" ] \
+            # ⛔ A PUSH THAT MERGES THE DEFAULT BRANCH IN (row 280, saltbench #270 2026-12-20): BEFORE..HEAD then holds the mainline's
+            #   own commits, scanned when they landed, and saltbench's delta gate re-flagged lines the mainline's ratchets accept (1,132
+            #   commits, three accepted October lines). When the merge-base with origin/$DEF is NOT under the before-sha, this push
+            #   brought the mainline in, and what is new is what the branch adds over it. Driven: scripts/push_range_test.py.
+            #   row 289 (kent's read of saltbench #532): the REMOTE-TRACKING ref by its full name. "origin/$DEF" is outranked by a tag or local head
+            #   of that name, and a tag on the push's first new commit then hid it from this gate (push_range_test.py).
+            if MB=$(git merge-base "refs/remotes/origin/$DEF" HEAD 2>/dev/null) && [ -n "$MB" ] \
+               && [ "$MB" != "$(git rev-parse HEAD)" ] \
+               && ! git merge-base --is-ancestor "$MB" "$BEFORE" 2>/dev/null; then
+              RANGE="$MB..HEAD"
+              echo "push delta brought origin/$DEF in ($MB is not under the before-sha): what this branch adds over it -> $RANGE"
+            else
+              echo "push delta: $RANGE"
+            fi
+          # row 289 F1 (kent's read of saltbench #533): this arm (a before-sha that is zeros, unreachable, or empty on a pull_request run) names
+          #   the remote-tracking ref in full too; "origin/$DEF" let a tag or local head of that name choose the merge-base here.
+          elif MB=$(git merge-base "refs/remotes/origin/$DEF" HEAD 2>/dev/null) && [ -n "$MB" ] \
                && [ "$MB" != "$(git rev-parse HEAD)" ]; then
             RANGE="$MB..HEAD"
             echo "new branch: merge-base with origin/$DEF -> $RANGE"
@@ -201,8 +276,10 @@ jobs:
             echo "      no usable merge-base, no parent commit). Refusing to guess."
             exit 1
           fi
-          echo "scanning $RANGE"
-          python scripts/check_private_paths.py --range "$RANGE"
+          if [ "$RANGE" != none ]; then
+            echo "scanning $RANGE"
+            python scripts/check_private_paths.py --range "$RANGE"
+          fi
       - name: tree ratchet -- residue the delta gate already fired on must not survive the next green
         run: |
           # The delta arm charges the commit that ADDS a private path; it cannot charge
