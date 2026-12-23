@@ -81,9 +81,33 @@ default_remote_branch() {
 # commands that inherit this stdin, and a consumer inside the loop would eat the
 # refs it has not read yet -- silently checking fewer refs than were pushed.
 TMPIN=$(mktemp) || { echo "pre-push REFUSED: mktemp failed." >&2; exit 1; }
-cleanup() { [ -n "${TMPIN:-}" ] && rm -f -- "$TMPIN"; }
+TMPTAG=
+cleanup() {
+  [ -n "${TMPIN:-}" ] && rm -f -- "$TMPIN"
+  [ -n "${TMPTAG:-}" ] && rm -f -- "$TMPTAG"
+}
 trap cleanup EXIT
+TMPTAG=$(mktemp) || { echo "pre-push REFUSED: mktemp failed." >&2; exit 1; }
 cat > "$TMPIN"
+
+# read_tag_text <tag object> <commit it leads to>: 0 = its own text is clean.
+# An annotated tag is an object with a text of its own, and no range of commits holds
+# it (ARM 3e). The gate reads commit messages, so the text is handed to it as one: a
+# commit object that nothing names and nothing pushes, on the tag's own commit, with
+# its tree, so that the text is all it adds. The WHOLE object is read, its header with
+# it: a tag's name is published too. A step that fails refuses.
+read_tag_text() {
+  git cat-file tag "$1" > "$TMPTAG" 2>/dev/null || return 1
+  if hit=$(LC_ALL=C grep -a -nE 'Claude-Session:|claude\.ai/code/session_' "$TMPTAG"); then
+    echo "pre-push REFUSED: the annotated tag $1 carries a session trailer/URL in its text." >&2
+    printf '%s\n' "$hit" | sed 's/^/      text line /' >&2
+    return 1
+  fi
+  probe=$(GIT_AUTHOR_NAME=pre-push GIT_AUTHOR_EMAIL=pre-push@example.invalid \
+    GIT_COMMITTER_NAME=pre-push GIT_COMMITTER_EMAIL=pre-push@example.invalid \
+    git commit-tree "$2^{tree}" -p "$2" < "$TMPTAG") && [ -n "$probe" ] || return 1
+  ( cd "$ROOT" && "$PY" "$GATE" --range "$2..$probe" ) < /dev/null
+}
 
 status=0
 seen=0
@@ -103,16 +127,32 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 
   # A tag of a blob or a tree has no commit to read, and every `rev-list` below would
   # fail on it: refused, never "adds NO commit" (ARM 3d-tag).
-  if ! git rev-parse --verify --quiet "${local_sha}^{commit}" >/dev/null 2>&1; then
+  # `tip` is the commit itself: an annotated tag has a name of its own, which is never
+  # equal to a merge-base, and a release tag on main was refused for it (ARM 3e-clean).
+  if ! tip=$(git rev-parse --verify --quiet "${local_sha}^{commit}" 2>/dev/null) || [ -z "$tip" ]; then
     echo "pre-push REFUSED: ${local_ref:-<ref>} does not name a commit; this hook cannot read what it holds." >&2
     status=1
     continue
   fi
 
+  # ---- ARM 0: the text of an annotated tag, and of each tag inside it --------
+  obj=$local_sha
+  while [ -n "$obj" ] && [ "$(git cat-file -t "$obj" 2>/dev/null)" = tag ]; do
+    if ! read_tag_text "$obj" "$tip"; then
+      echo "pre-push REFUSED: the text of the annotated tag ${obj} (${local_ref:-<ref>}) is not clean, or could not be read." >&2
+      echo "  Write the tag again (git tag -f -a) before the push: a pushed tag object" >&2
+      echo "  is served by sha as a commit is." >&2
+      status=1
+      continue 2
+    fi
+    echo "pre-push OK: the text of the annotated tag ${obj} (${local_ref:-<ref>}) is read."
+    obj=$(git cat-file tag "$obj" | sed -n '1s/^object //p')
+  done
+
   RANGE=
   WHY=
   if [ -n "${remote_sha:-}" ] && [ "$remote_sha" != "$ZERO" ] \
-     && [ -n "$(git rev-list -n 1 "${remote_sha}..${local_sha}" 2>/dev/null)" ]; then
+     && [ -n "$(git rev-list -n 1 "${remote_sha}..${tip}" 2>/dev/null)" ]; then
     # `remote..local` is taken whenever it HOLDS A COMMIT. It is empty in two cases,
     # and both are read like a new ref, below:
     #   the old tip is not in this clone (a history rewrite; git exits 128), and
@@ -121,19 +161,25 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     # NOT AN ANCESTRY TEST: that also sends a REBASED or REWRITTEN ref below, where a
     # rewrite from the root is read by its messages alone, and a clone that has not
     # fetched since a purge of main skips the purged commit (ARM 3d).
-    RANGE="${remote_sha}..${local_sha}"
+    RANGE="${remote_sha}..${tip}"
     WHY="delta against the remote tip"
   else
     DEF=$(default_remote_branch) || DEF=
     MB=
-    [ -n "$DEF" ] && MB=$(git merge-base "$DEF" "$local_sha" 2>/dev/null)
-    if [ -n "${MB:-}" ] && [ "$MB" != "$(git rev-parse "$local_sha")" ]; then
-      RANGE="${MB}..${local_sha}"
+    [ -n "$DEF" ] && MB=$(git merge-base "$DEF" "$tip" 2>/dev/null)
+    if [ -n "${MB:-}" ] && [ "$MB" != "$tip" ]; then
+      RANGE="${MB}..${tip}"
       WHY="ref new to origin (or rewound): merge-base with $DEF"
     else
       # The merge-base arm degenerates when the pushed ref IS the default
       # branch's tip, or is an ancestor of it. Bound the new commits directly.
-      NEW=$(git rev-list "$local_sha" --not --remotes=origin 2>/dev/null)
+      # An error here (a remote-tracking ref whose object is gone) prints nothing too,
+      # and nothing is what "adds NO commit" looks like: refused (ARM 3h).
+      if ! NEW=$(git rev-list "$tip" --not --remotes=origin); then
+        echo "pre-push REFUSED: cannot list the commits that origin does not have (${local_ref:-<ref>}); git's words are above." >&2
+        status=1
+        continue
+      fi
       if [ -z "${NEW:-}" ]; then
         echo "pre-push OK: ${local_ref:-<ref>} -> ${remote_ref:-<ref>} adds NO commit that origin does not already have; nothing to scan."
         continue
@@ -141,14 +187,14 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       OLDEST=$(printf '%s\n' "$NEW" | tail -1)
       BASE=$(git rev-parse --verify --quiet "${OLDEST}^" 2>/dev/null) || BASE=
       if [ -n "${BASE:-}" ]; then
-        RANGE="${BASE}..${local_sha}"
+        RANGE="${BASE}..${tip}"
         WHY="no usable merge-base: parent of the oldest commit origin lacks"
       else
         # A ROOT commit is in the delta, so there is no two-dot range that
         # contains it. Stated, never hidden: on a one-dot range the gate's file
         # arm cannot run (`git diff <one-dot>` compares the WORKING TREE, not a
         # delta), so this push is scanned BY MESSAGE ONLY.
-        RANGE="$local_sha"
+        RANGE="$tip"
         WHY="ROOT COMMIT in the delta -- one-dot range, MESSAGE ARM ONLY (declared gap, not a clean bill)"
       fi
     fi

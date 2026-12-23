@@ -338,6 +338,110 @@ if git -C "$REMOTE" cat-file -e "$BLOB3D" 2>/dev/null; then bad "red-tag-to-blob
 else printf '       +   red-tag-to-blob, red-new-blob-tag: the blob did NOT reach the remote\n'; fi
 git -C "$W" tag -d moved3d new3d >/dev/null
 
+# ── ARM 3e ── the TEXT OF AN ANNOTATED TAG. No range of commits holds it, so no range can read it: a tag pushed over a clean commit
+#   carried any text to the remote. A MOVED tag was refused before 2026-12-22 only because its range was empty (a reader's MED on #38).
+#   3e-moved is that push; 3e-main names a commit that origin has, where the hook used to stop at "adds NO commit"; 3e-inner is a clean
+#   tag of a leaking tag (both objects are sent); 3e-nul holds a byte no commit message may hold, so the text can not be read; 3e-clean is the control: a clean tag, new,
+#   re-annotated or on main (a release), is read and passes.
+tag_text() { # <name> <object> <text>
+  git -C "$W" tag -f -a "$1" -F - "$2" >/dev/null <<EOF
+$3
+EOF
+}
+tag_absent() { # <label> <tag name in $W>
+  _to=$(git -C "$W" rev-parse --verify --quiet "refs/tags/$2") || { bad "$1: the fixture has no tag $2"; return; }
+  if git -C "$REMOTE" cat-file -e "$_to" 2>/dev/null; then bad "$1: THE TAG OBJECT REACHED THE REMOTE"
+  else printf '       +   %s: the tag object did NOT reach the remote\n' "$1"; fi
+}
+note "ARM 3e-clean  a clean annotated tag, new and re-annotated      expect 0"
+git -C "$W" checkout -q -b tagged
+commit_file tagged.txt "nothing wrong with this line" "tagged: a clean commit ahead of main"
+run_push 0 green-tagged-branch origin tagged
+tag_text t3e HEAD "a clean release note"
+run_push 0 green-tag-new origin refs/tags/t3e
+expect_out green-tag-new "text of the annotated tag"
+tag_text t3e HEAD "a clean release note, written again"
+run_push 0 green-tag-again -f origin refs/tags/t3e
+expect_out green-tag-again "text of the annotated tag"
+tag_text c3e "$GOOD" "a clean release note on main"
+run_push 0 green-tag-on-main origin refs/tags/c3e
+expect_out green-tag-on-main "text of the annotated tag"
+expect_out green-tag-on-main "adds NO commit that origin does not already have"
+note "ARM 3e-moved  the same tag, re-annotated with a private path   expect 1"
+tag_text t3e HEAD "see $PRIVATE_PATH for the note"
+run_push 1 red-tag-moved -f origin refs/tags/t3e
+expect_out red-tag-moved "private-record path"
+tag_absent red-tag-moved t3e
+note "ARM 3e-new  a new tag with a private path in its text          expect 1"
+tag_text n3e HEAD "see $PRIVATE_PATH for the note"
+run_push 1 red-tag-new origin refs/tags/n3e
+expect_out red-tag-new "private-record path"
+tag_absent red-tag-new n3e
+note "ARM 3e-main  the same on a commit that origin already has      expect 1"
+tag_text m3e "$GOOD" "see $PRIVATE_PATH for the note"
+run_push 1 red-tag-main origin refs/tags/m3e
+expect_out red-tag-main "private-record path"
+tag_absent red-tag-main m3e
+note "ARM 3e-session  a session trailer in a tag's text              expect 1"
+tag_text s3e HEAD "${TRAILER_KEY}: 0123456789abcdef"
+run_push 1 red-tag-session origin refs/tags/s3e
+expect_out red-tag-session "session trailer/URL in its text"
+tag_absent red-tag-session s3e
+note "ARM 3e-inner  a clean tag of a leaking tag                     expect 1"
+N3E=$(git -C "$W" rev-parse refs/tags/n3e)
+tag_text o3e "$N3E" "a clean note over another tag"
+run_push 1 red-tag-inner origin refs/tags/o3e
+expect_out red-tag-inner "private-record path"
+tag_absent red-tag-inner o3e
+note "ARM 3e-nul  a text the hook cannot hand to the gate           expect 1"
+H3E=$(git -C "$W" rev-parse HEAD)
+Z3E=$(printf 'object %s\ntype commit\ntag z3e\ntagger p <p@example.invalid> 1700000000 +0000\n\nfirst\000see %s\n' "$H3E" "$PRIVATE_PATH" \
+  | git -C "$W" hash-object -t tag -w --stdin --literally) && git -C "$W" update-ref refs/tags/z3e "$Z3E" || bad "red-tag-nul: the fixture's tag was not made"
+run_push 1 red-tag-nul origin refs/tags/z3e
+expect_out red-tag-nul "is not clean, or could not be read"
+tag_absent red-tag-nul z3e
+git -C "$W" tag -d t3e c3e n3e m3e s3e o3e z3e >/dev/null
+
+# ── ARM 3f ── TWO REFS IN ONE PUSH, the leak in the second line and then in the first: every line is read, and one refusal stops both.
+note "ARM 3f  two refs in one push, one of them leaks                expect 1"
+git -C "$W" checkout -q -b two-clean "$GOOD"
+commit_file two1.txt "nothing wrong with this line" "two: the clean one"
+git -C "$W" checkout -q -b two-leak "$GOOD"
+commit_file two2.txt "the record is at $PRIVATE_PATH" "two: the leaking one"
+for order in "a-clean b-leak" "a-leak b-clean"; do   # git sends the refs in the order of their names at the remote
+  first=${order%% *}; second=${order##* }
+  run_push 1 "red-two-refs" origin "two-${first#a-}:$first" "two-${second#b-}:$second"
+  expect_out red-two-refs "private-record path"
+  [ -z "$(remote_tip "$first")$(remote_tip "$second")" ] || bad "red-two-refs ($order): A REF REACHED THE REMOTE"
+done
+
+# ── ARM 3g ── THE REMOTE'S TIP IS NOT IN THIS CLONE (somebody else rewrote the ref). `old..new` cannot be read, so the push is read like
+#   a new ref: a leak in it is refused, a clean one passes.
+note "ARM 3g  the remote's tip is unknown to this clone              expect 1, 0"
+UNKNOWN=$(git -C "$REMOTE" -c user.name=other -c user.email=other@example.invalid commit-tree "$GOOD^{tree}" -p "$GOOD" -m "written elsewhere")
+git -C "$REMOTE" update-ref refs/heads/elsewhere "$UNKNOWN"
+if git -C "$W" cat-file -e "$UNKNOWN" 2>/dev/null; then bad "unknown-tip: the fixture's commit is in the clone, so this arm tests nothing"; fi
+run_push 1 red-unknown-tip -f origin two-leak:elsewhere
+expect_out red-unknown-tip "private-record path"
+[ -n "$UNKNOWN" ] && [ "$(remote_tip elsewhere)" = "$UNKNOWN" ] || bad "red-unknown-tip: THE REMOTE REF MOVED"
+run_push 0 green-unknown-tip -f origin two-clean:elsewhere
+expect_out green-unknown-tip "merge-base with refs/remotes/origin/"
+
+# ── ARM 3h ── A REMOTE-TRACKING REF THIS CLONE CANNOT READ. "What origin does not have" cannot be listed; the error printed nothing, and
+#   the hook read nothing as "adds NO commit". The pushed branch has no merge-base with main, which is what leads to that list.
+note "ARM 3h  a broken remote-tracking ref, a leak on a new root     expect 1"
+git -C "$W" checkout -q --orphan broken3h
+commit_file broken3h.txt "nothing wrong with this line" "see $PRIVATE_PATH for the note"
+BROKEN3H="$W/.git/refs/remotes/origin/broken3h-ref"
+printf '%s\n' 1234567890123456789012345678901234567890 > "$BROKEN3H"
+if git -C "$W" rev-list -n 1 HEAD --not --remotes=origin >/dev/null 2>&1; then bad "red-broken-ref: this git lists past the broken ref, so the arm tests nothing"; fi
+run_push 1 red-broken-ref origin broken3h
+expect_out red-broken-ref "cannot list the commits that origin does not have"
+[ -z "$(remote_tip broken3h)" ] || bad "red-broken-ref: THE REF REACHED THE REMOTE"
+rm -f -- "$W/.git/refs/remotes/origin/broken3h-ref"
+git -C "$W" checkout -q main
+git -C "$W" branch -q -D tagged two-clean two-leak broken3h
+
 # ── ARM 4 ── a private-record path in a COMMIT MESSAGE.
 note "ARM 4  private path in a commit MESSAGE                       expect 1"
 BEFORE_TIP=$(remote_tip main)
