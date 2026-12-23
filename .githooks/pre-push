@@ -76,10 +76,19 @@ done
 #   A path on this disk is its directory, so a repository beside its namesake with .git is another place; the usual port of an address says nothing.
 place() {
   case "$1" in
-    /*|./*|../*|file://*) p=${1#file://}; [ -d "$p" ] || p=${p%/}.git; ( cd "$p" 2>/dev/null && pwd -P ) || printf '%s\n' "$1" ;;
-    *) printf '%s\n' "$1" | tr 'A-Z' 'a-z' | sed -e 's#^\(ssh://[^/]*\):22/#\1/#' -e 's#^\(https://[^/]*\):443/#\1/#' \
-         -e 's#^[a-z+]*://##' -e 's#^[^/@]*@##' -e 's#^\([^/:]*\):#\1/#' -e 's#/*$##' -e 's#\.git$##' ;;
+    file://localhost/*) p=${1#file://localhost} ;;
+    file://*) p=${1#file://} ;;
+    *://*) p= ;;
+    *) p=$1; case "${p%%/*}" in *:*) p= ;; esac ;;   # git's own rule: a colon before the first slash is host:path, anything else is a path
   esac
+  if [ -n "$p" ]; then
+    case "$p" in /*) ;; *) p=./$p ;; esac
+    [ -d "$p" ] || p=${p%/}.git; ( cd "$p" 2>/dev/null && pwd -P ) || printf '%s\n' "$1"
+  else
+    printf '%s\n' "$1" | tr 'A-Z' 'a-z' | sed -e 's#^git+ssh://#ssh://#' -e 's#^ssh+git://#ssh://#' \
+      -e 's#^\(ssh://[^/]*\):22/#\1/#' -e 's#^\(https://[^/]*\):443/#\1/#' -e 's#^\(http://[^/]*\):80/#\1/#' \
+      -e 's#^[a-z+]*://##' -e 's#^[^/@]*@##' -e 's#^\([^/:]*\):#\1/#' -e 's#/*$##' -e 's#\.git$##'
+  fi
 }
 BRNOTE=
 if [ -n "${1:-}" ] && [ "$1" != origin ]; then
