@@ -392,7 +392,9 @@ byte is due. It can then serve 16 MiB, at 7 cycles instead of 4 for each fetch a
   while every fetch and load is served this way.
 
 The `sof` way was simulated at the pins on the submitted RTL and on the signed-off netlist, the other
-way on the RTL only, both without delays. Neither was measured on silicon. The instruction tests in
+way on the RTL only, both without delays. Neither was measured on silicon. Both benches are published in
+the SaltWorks repository: [`SaltWorks/Silicon/Sim/ndf_bus_window/`](https://github.com/jyh/saltworks/tree/master/SaltWorks/Silicon/Sim/ndf_bus_window) for the `sof` way, and
+[`SaltWorks/Silicon/Sim/ndf_three_hosts/`](https://github.com/jyh/saltworks/tree/master/SaltWorks/Silicon/Sim/ndf_three_hosts) for the other. The instruction tests in
 the erratum and the Lean theorem about the core both hold `sof` low and do not cover the `sof` way.
 
 **Clock.** The design is specified at a 55 ns period (18,181,818 Hz). That figure
