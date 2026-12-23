@@ -71,8 +71,17 @@ done
 
 # EVERY PUSH IS JUDGED BY ORIGIN's REFS, whichever remote it goes to: origin is the public forge, and what it has is public already. A push
 #   elsewhere says so in its receipt (ARM 23x). $1, the remote's name, is never printed: it can be a URL.
+#   A push that names origin by its ADDRESS is a push to origin, however the address is written (ARM 23x-address).
+#   LIMIT: a mirror of origin, or an old address of it, that this clone's origin does not name is "elsewhere".
+place() { printf '%s\n' "$1" | tr 'A-Z' 'a-z' | sed -e 's#^[a-z+]*://##' -e 's#^[^/@]*@##' -e 's#^\([^/:]*\):#\1/#' -e 's#/*$##' -e 's#\.git$##'; }
 BRNOTE=
-[ -n "${1:-}" ] && [ "$1" != origin ] && BRNOTE=" [judged by origin's refs: what origin has is public already and was not read again]"
+if [ -n "${1:-}" ] && [ "$1" != origin ]; then
+  BRNOTE=" [judged by origin's refs: what origin has is public already and was not read again]"
+  TO=$(place "${2:-$1}")
+  while IFS= read -r u; do [ -n "$u" ] && [ "$(place "$u")" = "$TO" ] && BRNOTE=; done <<EOF
+$(git remote get-url --all origin 2>/dev/null; git remote get-url --push --all origin 2>/dev/null)
+EOF
+fi
 
 # origin's default branch, for the base of a ref origin does not yet have.
 # row 292 (saltbench #534): FULL ref names. The loop named the bare origin/main, which a tag or local head of that name outranks: the
@@ -105,21 +114,24 @@ cat > "$TMPIN" || { echo "pre-push REFUSED: the list of pushed refs could not be
 #     a commit is public when a tip that origin has NOW reaches it;
 #     when origin's default branch no longer holds this clone's copy of it (rewritten, taken back, gone), nothing is pushed before a fetch.
 #   MOVED ON (somebody else pushed) is not that: the new tip is fetched as an object, no ref of this clone is written, and the push goes on (ARM 23u).
-#   LIMIT: a commit that only a ref outside refs/heads/ holds at origin (a tag, a pull request) is read again, which refuses too much, never too little.
+#   A clone that knows no default branch (it holds one branch alone; or the default is no main or master, and origin/HEAD is not set) asks after each
+#   branch of origin that it holds (ARM 23n).
+#   LIMITS: a commit that only a ref outside refs/heads/ holds at origin (a tag, a pull request) is read again, which refuses too much, never too
+#   little. Origin is asked on every push, to another remote too, and the push waits as long as git does for an answer; a push to origin whose FETCH
+#   address does not answer is refused, though its push address may.
 STALE=
 DEF=$(default_remote_branch) || DEF=
 if git ls-remote --heads origin < /dev/null > "$TIPS" 2>/dev/null; then
-  if [ -n "$DEF" ]; then
-    DEFREF=refs/heads/${DEF#refs/remotes/origin/}
-    COPY=$(git rev-parse --verify --quiet "$DEF")
-    TIP=$(awk -v r="$DEFREF" '$2 == r { print $1 }' "$TIPS")
-    if [ "$TIP" != "$COPY" ]; then
-      git cat-file -e "$TIP" 2>/dev/null \
-        || git -c gc.auto=0 -c maintenance.auto=false fetch -q --no-tags --no-write-fetch-head --refmap= origin "$DEFREF" < /dev/null > /dev/null 2>&1
-      git merge-base --is-ancestor "$COPY" "$TIP" 2>/dev/null \
-        || STALE="${DEFREF} on origin is not what this clone last fetched, and does not hold it any more (origin has ${TIP:-no such branch})"
-    fi
-  fi
+  for ref in ${DEF:-$(git for-each-ref --format='%(refname)' refs/remotes/origin/)}; do   # no ref name holds a space or a glob
+    ATORIGIN=refs/heads/${ref#refs/remotes/origin/}
+    COPY=$(git rev-parse --verify --quiet "$ref")
+    TIP=$(awk -v r="$ATORIGIN" '$2 == r { print $1 }' "$TIPS")
+    [ "$TIP" = "$COPY" ] && continue
+    git cat-file -e "$TIP" 2>/dev/null \
+      || git -c gc.auto=0 -c maintenance.auto=false fetch -q --no-tags --no-write-fetch-head --refmap= origin "$ATORIGIN" < /dev/null > /dev/null 2>&1
+    git merge-base --is-ancestor "$COPY" "$TIP" 2>/dev/null \
+      || STALE="${ATORIGIN} on origin is not what this clone last fetched, and does not hold it any more (origin has ${TIP:-no such branch})"
+  done
 elif [ -n "$BRNOTE" ]; then
   git for-each-ref --format='%(objectname)%09%(refname)' refs/remotes/origin/ > "$TIPS"
   BRNOTE="$BRNOTE [origin could not be asked what it has now: this clone's copy of its refs was believed]"
@@ -127,7 +139,9 @@ else
   STALE="origin could not be asked what it has now"
 fi
 # "^<sha>" for each of those tips that is a commit of this repository
-cut -f1 "$TIPS" | git cat-file --batch-check='%(objectname) %(objecttype)' | sed -n 's/^\([0-9a-f]*\) commit$/^\1/p' > "$PUBLIC"
+cut -f1 "$TIPS" > "$TMPTAG" && git cat-file --batch-check='%(objectname) %(objecttype)' < "$TMPTAG" > "$TIPS" \
+  && sed -n 's/^\([0-9a-f]*\) commit$/^\1/p' "$TIPS" > "$PUBLIC" \
+  || { echo "pre-push REFUSED: what origin has now could not be read, so nothing can be judged by it." >&2; exit 1; }
 new_to_origin() { { printf '%s\n' "$1"; cat "$PUBLIC"; } | git rev-list --stdin; }   # the commits of $1 that no tip of origin reaches, newest first
 
 # read_text <what it is> <commit>: 0 = what $TMPTAG holds is clean.
@@ -204,9 +218,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
 
-  # ---- THE NAME OF THE REF: as a page prints it, and as the subject of a merge will quote it, after the owner's name ----
+  # ---- THE NAME OF THE REF: as a page prints it, as the subject of a merge will quote it, after the owner's name, and as what follows refs/ ----
   name=${remote_ref#refs/}; name=${name#*/}
-  if ! printf '%s\nfrom owner/%s\n' "$name" "$name" > "$TMPTAG" || ! read_text "the name of the pushed ref" "$tip"; then
+  if ! printf '%s\nfrom owner/%s\n%s\n' "$name" "$name" "${remote_ref#refs/}" > "$TMPTAG" || ! read_text "the name of the pushed ref" "$tip"; then
     echo "pre-push REFUSED: the name of the pushed ref (${local_ref:-<ref>} -> its name at the remote) is not clean, or could not be read." >&2
     status=1
     continue
@@ -272,12 +286,19 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         RANGE="${BASE}..${tip}"
         WHY="no usable merge-base: parent of the oldest commit origin lacks"
       else
-        # A ROOT commit is in the delta, so there is no two-dot range that
-        # contains it. Stated, never hidden: on a one-dot range the gate's file
-        # arm cannot run (`git diff <one-dot>` compares the WORKING TREE, not a
-        # delta), so this push is scanned BY MESSAGE ONLY.
-        RANGE="$tip"
-        WHY="ROOT COMMIT in the delta -- one-dot range, MESSAGE ARM ONLY (declared gap, not a clean bill)"
+        # A ROOT commit is in the delta: no commit stands before it, and a one-dot range is read by its messages alone (`git diff <one-dot>`
+        # compares the WORKING TREE). So an EMPTY commit stands before it, one that nothing names and nothing pushes, and the files are read
+        # too (ARM 23r). The range then holds all that the ref reaches, what origin has with it: that refuses too much, never too little.
+        EMPTY=$(git mktree < /dev/null) \
+          && BASE=$(GIT_AUTHOR_NAME=pre-push GIT_AUTHOR_EMAIL=pre-push@example.invalid GIT_COMMITTER_NAME=pre-push GIT_COMMITTER_EMAIL=pre-push@example.invalid \
+               git commit-tree "$EMPTY" -m "before the first commit" < /dev/null) || BASE=
+        if [ -z "$BASE" ]; then
+          echo "pre-push REFUSED: ${local_ref:-<ref>} brings a root commit, and the empty commit to read it against could not be made." >&2
+          status=1
+          continue
+        fi
+        RANGE="${BASE}..${tip}"
+        WHY="a ROOT commit in the delta: all of it, from an empty tree"
       fi
     fi
   fi
