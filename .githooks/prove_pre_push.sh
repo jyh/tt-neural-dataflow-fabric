@@ -752,8 +752,10 @@ hooked_clone() { # <remote> <clone args...>: $W becomes a clone of it that this 
   cp "$PATHS_GATE" "$W/scripts/check_private_paths.py"; cp "$TRAILER_GATE" "$W/scripts/check_commit_trailers.py"
   for _kv in user.email=prover@example.invalid "user.name=pre-push prover" commit.gpgsign=false core.autocrlf=false core.hooksPath=.githooks; do git -C "$W" config "${_kv%%=*}" "${_kv#*=}"; done
 }
-moves_on() { # <bare repository> <branch>: somebody else's commit on top of it
-  _on=$(git -C "$1" -c user.name=other -c user.email=other@example.invalid commit-tree "$2^{tree}" -p "$2" -m "$2: somebody else's commit") && git -C "$1" update-ref "refs/heads/$2" "$_on" || bad "moves_on $2: the fixture did not move"
+MOVED=0
+moves_on() { # <bare repository> <branch>: somebody else's commit on top of it. Its message is counted: two that are made in one second would else
+             # be one commit, and the peer that `rebased` purges was then public still, under the branch that `gone` had pushed (run 51436296387)
+  MOVED=$((MOVED + 1)); _on=$(git -C "$1" -c user.name=other -c user.email=other@example.invalid commit-tree "$2^{tree}" -p "$2" -m "$2: somebody else's commit $MOVED") && git -C "$1" update-ref "refs/heads/$2" "$_on" || bad "moves_on $2: the fixture did not move"
 }
 no_default() { # <label> <bare repository>: the clone $W, whose origin has moved on, pushes a leak in a file and then a clean commit
   git -C "$W" checkout -q -b topic23n
