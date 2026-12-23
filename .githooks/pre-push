@@ -73,7 +73,14 @@ done
 #   elsewhere says so in its receipt (ARM 23x). $1, the remote's name, is never printed: it can be a URL.
 #   A push that names origin by its ADDRESS is a push to origin, however the address is written (ARM 23x-address).
 #   LIMIT: a mirror of origin, or an old address of it, that this clone's origin does not name is "elsewhere".
-place() { printf '%s\n' "$1" | tr 'A-Z' 'a-z' | sed -e 's#^[a-z+]*://##' -e 's#^[^/@]*@##' -e 's#^\([^/:]*\):#\1/#' -e 's#/*$##' -e 's#\.git$##'; }
+#   A path on this disk is its directory, so a repository beside its namesake with .git is another place; the usual port of an address says nothing.
+place() {
+  case "$1" in
+    /*|./*|../*|file://*) p=${1#file://}; [ -d "$p" ] || p=${p%/}.git; ( cd "$p" 2>/dev/null && pwd -P ) || printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$1" | tr 'A-Z' 'a-z' | sed -e 's#^\(ssh://[^/]*\):22/#\1/#' -e 's#^\(https://[^/]*\):443/#\1/#' \
+         -e 's#^[a-z+]*://##' -e 's#^[^/@]*@##' -e 's#^\([^/:]*\):#\1/#' -e 's#/*$##' -e 's#\.git$##' ;;
+  esac
+}
 BRNOTE=
 if [ -n "${1:-}" ] && [ "$1" != origin ]; then
   BRNOTE=" [judged by origin's refs: what origin has is public already and was not read again]"
@@ -115,11 +122,13 @@ cat > "$TMPIN" || { echo "pre-push REFUSED: the list of pushed refs could not be
 #     when origin's default branch no longer holds this clone's copy of it (rewritten, taken back, gone), nothing is pushed before a fetch.
 #   MOVED ON (somebody else pushed) is not that: the new tip is fetched as an object, no ref of this clone is written, and the push goes on (ARM 23u).
 #   A clone that knows no default branch (it holds one branch alone; or the default is no main or master, and origin/HEAD is not set) asks after each
-#   branch of origin that it holds (ARM 23n).
+#   branch of origin that it holds (ARM 23n). One that origin deleted or wrote again refuses only a push that carries a commit of it that no tip of
+#   origin reaches now: a merged or rebased branch of somebody else is no fault of any other push (ARM 23n-peer).
 #   LIMITS: a commit that only a ref outside refs/heads/ holds at origin (a tag, a pull request) is read again, which refuses too much, never too
 #   little. Origin is asked on every push, to another remote too, and the push waits as long as git does for an answer; a push to origin whose FETCH
 #   address does not answer is refused, though its push address may.
-STALE=
+STALE=; GONE=
+stale() { printf '%s\n' "$1 on origin is not what this clone last fetched, and does not hold it any more (origin has ${2:-no such branch})"; }
 DEF=$(default_remote_branch) || DEF=
 if git ls-remote --heads origin < /dev/null > "$TIPS" 2>/dev/null; then
   for ref in ${DEF:-$(git for-each-ref --format='%(refname)' refs/remotes/origin/)}; do   # no ref name holds a space or a glob
@@ -129,8 +138,8 @@ if git ls-remote --heads origin < /dev/null > "$TIPS" 2>/dev/null; then
     [ "$TIP" = "$COPY" ] && continue
     git cat-file -e "$TIP" 2>/dev/null \
       || git -c gc.auto=0 -c maintenance.auto=false fetch -q --no-tags --no-write-fetch-head --refmap= origin "$ATORIGIN" < /dev/null > /dev/null 2>&1
-    git merge-base --is-ancestor "$COPY" "$TIP" 2>/dev/null \
-      || STALE="${ATORIGIN} on origin is not what this clone last fetched, and does not hold it any more (origin has ${TIP:-no such branch})"
+    git merge-base --is-ancestor "$COPY" "$TIP" 2>/dev/null && continue
+    if [ -n "$DEF" ]; then STALE=$(stale "$ATORIGIN" "$TIP"); else GONE="$GONE $COPY:$ATORIGIN:$TIP"; fi   # no ref name holds a colon
   done
 elif [ -n "$BRNOTE" ]; then
   git for-each-ref --format='%(objectname)%09%(refname)' refs/remotes/origin/ > "$TIPS"
@@ -200,8 +209,17 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       ;;
   esac
 
-  if [ -n "$STALE" ]; then
-    echo "pre-push REFUSED: ${STALE}." >&2
+  # what this push shares with a branch that origin deleted or wrote again: a commit of it that no tip of origin reaches now was removed there.
+  #   merge-base says "nothing in common" with 1; any other failure, of it or of the list, is not an answer
+  BACK=$STALE
+  for g in $GONE; do
+    MB=$(git merge-base --all "${g%%:*}" "$local_sha" 2>/dev/null); rc=$?
+    [ "$rc" -eq 1 ] && continue
+    [ "$rc" -eq 0 ] && NEW=$(new_to_origin "$MB") && [ -z "$NEW" ] && continue
+    g=${g#*:}; BACK=$(stale "${g%%:*}" "${g#*:}")
+  done
+  if [ -n "$BACK" ]; then
+    echo "pre-push REFUSED: ${BACK}." >&2
     echo "  ${local_ref:-<ref>} -> ${remote_ref:-<ref>} could publish commits again that were removed there. Run: git fetch --prune origin" >&2
     echo "  -- then look at what changed, and push: it is read as any other push is." >&2
     status=1
