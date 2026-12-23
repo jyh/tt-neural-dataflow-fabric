@@ -39,6 +39,7 @@ set -u
 
 ZERO=0000000000000000000000000000000000000000
 GATE=scripts/check_private_paths.py
+TRAILERS=scripts/check_commit_trailers.py
 
 # Interpreter chosen by EXECUTION, never by `command -v` -- on Windows the Store
 # ships an app-execution-alias stub named `python3` that is on PATH, answers the
@@ -55,13 +56,14 @@ if [ -z "$PY" ]; then
 fi
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=.
-if [ ! -f "$ROOT/$GATE" ]; then
-  echo "pre-push REFUSED: $GATE is not in this working tree." >&2
+for g in "$GATE" "$TRAILERS"; do
+  [ -f "$ROOT/$g" ] && continue
+  echo "pre-push REFUSED: $g is not in this working tree." >&2
   echo "  This hook derives its verdict from that gate and will not guess it." >&2
   echo "  (core.hooksPath is repo-global while .githooks/ is branch-local, so a" >&2
   echo "   checkout of a branch predating the gate lands exactly here.)" >&2
   exit 1
-fi
+done
 
 # origin's default branch, for the base of a ref origin does not yet have.
 # row 292 (saltbench #534): FULL ref names. The loop named the bare origin/main, which a tag or local head of that name outranks: the
@@ -95,18 +97,28 @@ cat > "$TMPIN"
 # it (ARM 3e). The gate reads commit messages, so the text is handed to it as one: a
 # commit object that nothing names and nothing pushes, on the tag's own commit, with
 # its tree, so that the text is all it adds. The WHOLE object is read, its header with
-# it: a tag's name is published too. A step that fails refuses.
+# it: a tag's name is published too. A step that fails refuses: grep says "nothing" with
+# 1 and "I could not look" with 2 (ARM 3e-tools). BOTH gates read it: no CI job reads a
+# tag, so the trailer gate's wider shapes are asked here or nowhere (ARM 3e-shapes). A
+# text that holds a gate's own record mark is refused: the gate would cut it there and
+# drop the rest (ARM 3e-mark).
 read_tag_text() {
   git cat-file tag "$1" > "$TMPTAG" 2>/dev/null || return 1
-  if hit=$(LC_ALL=C grep -a -nE 'Claude-Session:|claude\.ai/code/session_' "$TMPTAG"); then
+  hit=$(LC_ALL=C grep -a -nE 'Claude-Session:|claude\.ai/code/session_' "$TMPTAG"); rc=$?
+  if [ "$rc" -eq 0 ]; then
     echo "pre-push REFUSED: the annotated tag $1 carries a session trailer/URL in its text." >&2
     printf '%s\n' "$hit" | sed 's/^/      text line /' >&2
-    return 1
   fi
+  [ "$rc" -eq 1 ] || return 1
+  LC_ALL=C grep -a -qE '@@[A-Z]+COMMIT@@' "$TMPTAG"; rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "pre-push REFUSED: the annotated tag $1 holds the record mark of a gate (two at-signs, a word, COMMIT, two at-signs); the gate cannot read past it." >&2
+  fi
+  [ "$rc" -eq 1 ] || return 1
   probe=$(GIT_AUTHOR_NAME=pre-push GIT_AUTHOR_EMAIL=pre-push@example.invalid \
     GIT_COMMITTER_NAME=pre-push GIT_COMMITTER_EMAIL=pre-push@example.invalid \
     git commit-tree "$2^{tree}" -p "$2" < "$TMPTAG") && [ -n "$probe" ] || return 1
-  ( cd "$ROOT" && "$PY" "$GATE" --range "$2..$probe" ) < /dev/null
+  ( cd "$ROOT" && "$PY" "$GATE" --range "$2..$probe" && "$PY" "$TRAILERS" --range "$2..$probe" ) < /dev/null
 }
 
 status=0
@@ -148,6 +160,12 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     echo "pre-push OK: the text of the annotated tag ${obj} (${local_ref:-<ref>}) is read."
     obj=$(git cat-file tag "$obj" | sed -n '1s/^object //p')
   done
+  # The chain ends at the commit itself. Anything else is a step that failed, with a tag behind it unread.
+  if [ "$obj" != "$tip" ]; then
+    echo "pre-push REFUSED: the chain of ${local_ref:-<ref>} does not lead to its commit ${tip}; a tag in it could not be read." >&2
+    status=1
+    continue
+  fi
 
   RANGE=
   WHY=
@@ -207,7 +225,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   # MID-LINE: scripts/check_commit_trailers.py scans tracked file contents for
   # the same key anchored at line start, and this file is tracked.
   for sha in $(git rev-list "$RANGE" 2>/dev/null); do
-    hit=$(git log -1 --format=%B "$sha" | grep -nE 'Claude-Session:|claude\.ai/code/session_') || continue
+    hit=$(git log -1 --format=%B "$sha" | LC_ALL=C grep -a -nE 'Claude-Session:|claude\.ai/code/session_'); rc=$?
+    [ "$rc" -eq 1 ] && continue
+    if [ "$rc" -ne 0 ]; then
+      echo "pre-push REFUSED: the message of commit ${sha} could not be read for a session trailer (grep: ${rc})." >&2
+      bad=1
+      continue
+    fi
     short=$(git rev-parse --short "$sha")
     subj=$(git log -1 --format=%s "$sha")
     echo "pre-push REFUSED: commit ${short} carries a session trailer/URL in its message." >&2

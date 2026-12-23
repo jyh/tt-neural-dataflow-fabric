@@ -155,12 +155,13 @@ git -C "$W" remote add origin "$REMOTE"
 cp "$HOOK" "$W/.githooks/pre-push"
 chmod +x "$W/.githooks/pre-push"
 cp "$PATHS_GATE" "$W/scripts/check_private_paths.py"
+cp "$TRAILER_GATE" "$W/scripts/check_commit_trailers.py"
 git -C "$W" config core.hooksPath .githooks
 
 commit_file() { # <path> <content> <message>
   printf '%s\n' "$2" > "$W/$1"
   git -C "$W" add -- "$1"
-  git -C "$W" commit -q --no-verify -F - <<EOF
+  git -C "$W" commit -q --no-verify -F - <<EOF || bad "commit_file $1: the fixture's commit was not made"
 $3
 EOF
 }
@@ -400,7 +401,61 @@ Z3E=$(printf 'object %s\ntype commit\ntag z3e\ntagger p <p@example.invalid> 1700
 run_push 1 red-tag-nul origin refs/tags/z3e
 expect_out red-tag-nul "is not clean, or could not be read"
 tag_absent red-tag-nul z3e
-git -C "$W" tag -d t3e c3e n3e m3e s3e o3e z3e >/dev/null
+# What passed unread before (a reader's line 78 on #38): the shapes that only the trailer gate holds, for no CI job reads a tag; a text that holds
+#   a gate's own record mark, which cuts the message there; a tool that FAILS (its status is not "nothing found"); a loop that stops short of the commit.
+note "ARM 3e-shapes  the session shapes of the trailer gate          expect 1"
+LOWKEY=$(printf '%s' "$TRAILER_KEY" | tr 'A-Z' 'a-z'); CHAT_HOST=claude.ai
+tag_text u3e HEAD "$LOWKEY : 0123456789abcdef"
+run_push 1 red-tag-lowkey origin refs/tags/u3e
+expect_out red-tag-lowkey "carry a forbidden trailer"
+expect_out red-tag-lowkey "is not clean, or could not be read"
+tag_absent red-tag-lowkey u3e
+tag_text v3e HEAD "the talk is at https://$CHAT_HOST/chat/0123456789abcdef"
+run_push 1 red-tag-chat origin refs/tags/v3e
+expect_out red-tag-chat "carry a forbidden trailer"
+expect_out red-tag-chat "is not clean, or could not be read"
+tag_absent red-tag-chat v3e
+note "ARM 3e-mark  a gate's record mark, then a private path         expect 1"
+for m in PATH JAS; do   # after each mark, the one leak that only the gate of that mark would have read
+  leak=$PRIVATE_PATH; [ "$m" = PATH ] || leak="https://$CHAT_HOST/chat/0123456789abcdef"
+  tag_text "w3e$m" HEAD "a note
+@@${m}COMMIT@@
+see $leak"
+  run_push 1 "red-tag-mark-$m" origin "refs/tags/w3e$m"
+  expect_out "red-tag-mark-$m" "holds the record mark of a gate"
+  tag_absent "red-tag-mark-$m" "w3e$m"
+done
+note "ARM 3e-tools  grep fails, then sed fails, in the hook          expect 1"
+REAL_PATH=$PATH
+for t in grep sed; do mkdir -p "$SBX/no-$t"; printf '#!/bin/sh\nexit 2\n' > "$SBX/no-$t/$t"; chmod +x "$SBX/no-$t/$t"; done
+if "$SBX/no-grep/grep" x /dev/null; [ $? -eq 2 ]; then :; else bad "red-tag-no-grep: the failing grep does not run"; fi
+PATH="$SBX/no-grep:$REAL_PATH"; git -C "$W" push origin refs/tags/s3e > "$OUT" 2>&1; rc=$?; PATH=$REAL_PATH
+if [ "$rc" -eq 1 ]; then printf '  ok   %-22s exit=%s (expected 1)\n' red-tag-no-grep "$rc"; else printf '  FAIL %-22s exit=%s expected=1\n' red-tag-no-grep "$rc"; fail=$((fail + 1)); fi
+expect_out red-tag-no-grep "could not be read"
+tag_absent red-tag-no-grep s3e
+tag_text o3e "$N3E" "a clean note over another tag"
+PATH="$SBX/no-sed:$REAL_PATH"; git -C "$W" push origin refs/tags/o3e > "$OUT" 2>&1; rc=$?; PATH=$REAL_PATH
+if [ "$rc" -eq 1 ]; then printf '  ok   %-22s exit=%s (expected 1)\n' red-tag-no-sed "$rc"; else printf '  FAIL %-22s exit=%s expected=1\n' red-tag-no-sed "$rc"; fail=$((fail + 1)); fi
+expect_out red-tag-no-sed "does not lead to its commit"
+tag_absent red-tag-no-sed o3e
+note "ARM 0-gates  a gate is not in the working tree                 expect 1"
+for g in check_private_paths.py check_commit_trailers.py; do
+  mv "$W/scripts/$g" "$SBX/$g.away" || bad "red-no-gate: $g could not be moved away"
+  run_push 1 "red-no-${g%.py}" origin HEAD:refs/heads/nogate
+  expect_out "red-no-${g%.py}" "$g is not in this working tree"
+  mv "$SBX/$g.away" "$W/scripts/$g"
+done
+note "ARM 1-tools  grep fails over a commit's session trailer        expect 1"
+git -C "$W" checkout -q -b nogrep "$GOOD"
+commit_file nogrep.txt "nothing wrong with this line" "nogrep: a trailer in the message
+
+${TRAILER_KEY}: 0123456789abcdef"
+PATH="$SBX/no-grep:$REAL_PATH"; git -C "$W" push origin nogrep > "$OUT" 2>&1; rc=$?; PATH=$REAL_PATH
+if [ "$rc" -eq 1 ]; then printf '  ok   %-22s exit=%s (expected 1)\n' red-commit-no-grep "$rc"; else printf '  FAIL %-22s exit=%s expected=1\n' red-commit-no-grep "$rc"; fail=$((fail + 1)); fi
+expect_out red-commit-no-grep "could not be read"
+[ -z "$(remote_tip nogrep)" ] && printf '       +   red-commit-no-grep: the ref did NOT reach the remote\n' || bad "red-commit-no-grep: THE REF REACHED THE REMOTE"
+git -C "$W" checkout -q tagged
+git -C "$W" tag -d t3e c3e n3e m3e s3e o3e z3e u3e v3e w3ePATH w3eJAS >/dev/null
 
 # ── ARM 3f ── TWO REFS IN ONE PUSH, the leak in the second line and then in the first: every line is read, and one refusal stops both.
 note "ARM 3f  two refs in one push, one of them leaks                expect 1"
