@@ -295,8 +295,9 @@ registers, after one realign (`sof` or reset), with every other pin free in ever
 weight is used, bits 0 to 24 of its register are copies of one bit, so of the int8 weights only 0 and −1 can be there.
 A second method, a simulation of the netlist in which everything outside is unknown, gives the same.
 The state after power-up and before the first realign is not covered. These are simulations and proofs about the logic,
-without delays. There is no chip to measure yet. The benches are not published yet; the table follows from the source
-lines named above and can be checked by hand.
+without delays. There is no chip to measure yet. The second bench, with the solver's question,
+is published in the SaltWorks repository, [`SaltWorks/Silicon/Sim/ndf_network/`](https://github.com/jyh/saltworks/tree/master/SaltWorks/Silicon/Sim/ndf_network).
+The others are not. The table follows from the source lines named above and can be checked by hand.
 
 The Lean theorem and the SAT run on the cell, named above, stay true as stated. The theorem starts with the
 weight already in its register. The SAT run's specification says that the register moves up. Neither covers
