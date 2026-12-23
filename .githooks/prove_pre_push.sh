@@ -66,6 +66,9 @@ PYEOF
 }
 
 PRIVATE_PATH=$(read_const "$PATHS_GATE" '_EMPLOYER[0] + "/notes/x.md"') || PRIVATE_PATH=
+ROOTLESS_PATH=$(read_const "$PATHS_GATE" '_ROOTLESS[0] + "/x.md"') || ROOTLESS_PATH=
+ROOT_WORD=$(read_const "$PATHS_GATE" '_EMPLOYER[0]') || ROOT_WORD=
+[ -n "$ROOTLESS_PATH" ] && [ -n "$ROOT_WORD" ] || { note "FAIL: could not read the ref-name fixtures out of the gate"; exit 2; }
 TRAILER_KEY=$(read_const "$TRAILER_GATE" '_SESSION_KEY') || TRAILER_KEY=
 [ -n "$PRIVATE_PATH" ] || { note "FAIL: could not read the private-path fixture out of the gate"; exit 2; }
 [ -n "$TRAILER_KEY" ]  || { note "FAIL: could not read the trailer key out of the gate"; exit 2; }
@@ -318,7 +321,10 @@ git -C "$REMOTE" update-ref refs/heads/main "$GOOD"   # the purge; this clone do
 git -C "$W" checkout -q stale
 git -C "$W" rebase -q main || bad "red-stale-rebase: the fixture's rebase failed"
 run_push 1 red-stale-rebase -f origin stale
-expect_out red-stale-rebase "private-record path"
+expect_out red-stale-rebase "is not what this clone last fetched"
+git -C "$W" fetch -q origin
+run_push 1 red-stale-fetched -f origin stale
+expect_out red-stale-fetched "private-record path"
 [ -n "$STALETIP" ] && [ "$(remote_tip stale)" = "$STALETIP" ] || bad "red-stale-rebase: THE REMOTE REF MOVED"
 git -C "$W" checkout -q main
 git -C "$W" branch -q -D stale
@@ -407,12 +413,12 @@ note "ARM 3e-shapes  the session shapes of the trailer gate          expect 1"
 LOWKEY=$(printf '%s' "$TRAILER_KEY" | tr 'A-Z' 'a-z'); CHAT_HOST=claude.ai
 tag_text u3e HEAD "$LOWKEY : 0123456789abcdef"
 run_push 1 red-tag-lowkey origin refs/tags/u3e
-expect_out red-tag-lowkey "carry a forbidden trailer"
+expect_out red-tag-lowkey "trailer (line "
 expect_out red-tag-lowkey "is not clean, or could not be read"
 tag_absent red-tag-lowkey u3e
 tag_text v3e HEAD "the talk is at https://$CHAT_HOST/chat/0123456789abcdef"
 run_push 1 red-tag-chat origin refs/tags/v3e
-expect_out red-tag-chat "carry a forbidden trailer"
+expect_out red-tag-chat "session URL (line "
 expect_out red-tag-chat "is not clean, or could not be read"
 tag_absent red-tag-chat v3e
 note "ARM 3e-mark  a gate's record mark, then a private path         expect 1"
@@ -482,8 +488,9 @@ expect_out red-unknown-tip "private-record path"
 run_push 0 green-unknown-tip -f origin two-clean:elsewhere
 expect_out green-unknown-tip "merge-base with refs/remotes/origin/"
 
-# ── ARM 3h ── A REMOTE-TRACKING REF THIS CLONE CANNOT READ. "What origin does not have" cannot be listed; the error printed nothing, and
-#   the hook read nothing as "adds NO commit". The pushed branch has no merge-base with main, which is what leads to that list.
+# ── ARM 3h ── A REMOTE-TRACKING REF THIS CLONE CANNOT READ. "What origin does not have" could not be listed; the error printed nothing, and
+#   the hook read nothing as "adds NO commit". The list is now made from the tips origin has, so the push is read past the broken ref; when
+#   the list itself fails (3h-list), the push is refused. The pushed branch has no merge-base with main, which is what leads to that list.
 note "ARM 3h  a broken remote-tracking ref, a leak on a new root     expect 1"
 git -C "$W" checkout -q --orphan broken3h
 commit_file broken3h.txt "nothing wrong with this line" "see $PRIVATE_PATH for the note"
@@ -491,11 +498,211 @@ BROKEN3H="$W/.git/refs/remotes/origin/broken3h-ref"
 printf '%s\n' 1234567890123456789012345678901234567890 > "$BROKEN3H"
 if git -C "$W" rev-list -n 1 HEAD --not --remotes=origin >/dev/null 2>&1; then bad "red-broken-ref: this git lists past the broken ref, so the arm tests nothing"; fi
 run_push 1 red-broken-ref origin broken3h
-expect_out red-broken-ref "cannot list the commits that origin does not have"
+expect_out red-broken-ref "private-record path"
 [ -z "$(remote_tip broken3h)" ] || bad "red-broken-ref: THE REF REACHED THE REMOTE"
 rm -f -- "$W/.git/refs/remotes/origin/broken3h-ref"
+# git puts its own directory first in a hook's PATH, so a `git` that fails is out of a real push's reach: the hook is started directly.
+REAL_GIT=$(command -v git)
+drive_hook() { # <expected-exit> <label> <the git call that fails, a case pattern, or ''> <the ref line>
+  mkdir -p "$SBX/no-git"
+  if [ -n "$3" ]; then printf '#!/bin/sh\ncase "$*" in %s) echo "a planted failure" >&2; exit 128;; esac\nexec "%s" "$@"\n' "$3" "$REAL_GIT" > "$SBX/no-git/git"
+  else printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_GIT" > "$SBX/no-git/git"; fi
+  chmod +x "$SBX/no-git/git"; printf '%s\n' "$4" > "$SBX/ref-line.txt"
+  ( cd "$W" && PATH="$SBX/no-git:$PATH" sh .githooks/pre-push origin "$REMOTE" < "$SBX/ref-line.txt" ) > "$OUT" 2>&1; rc=$?
+  if [ "$rc" -eq "$1" ]; then printf '  ok   %-22s exit=%s (expected %s)\n' "$2" "$rc" "$1"; return 0; fi
+  printf '  FAIL %-22s exit=%s expected=%s\n' "$2" "$rc" "$1"; sed 's/^/         | /' "$OUT"; fail=$((fail + 1)); return 1
+}
+note "ARM 3h-list  the list of what origin lacks fails               expect 1"
+drive_hook 1 red-no-list '"rev-list --stdin"*|"rev-list "*--remotes*' "refs/heads/broken3h $(git -C "$W" rev-parse HEAD) refs/heads/broken3h $(printf '%040d' 0)"
+expect_out red-no-list "that origin lacks could not be listed"
 git -C "$W" checkout -q main
 git -C "$W" branch -q -D tagged two-clean two-leak broken3h
+
+# ── ARM 3i ── WHAT THE GATES ARE NOT SHOWN (kent's read of #38). 3i-replace: a replace ref in this clone puts a clean object in the place of the one
+#   that is sent. 3i-name: the NAME of a ref is published too. 3i-tree: a clean tag was refused for what the WORKING TREE holds, a file moved away or
+#   an edit nobody committed, which no tag publishes. 3i-tools: a step that fails is not "nothing found".
+note "ARM 3i-replace  a clean object stands in for the one sent      expect 1"
+git -C "$W" checkout -q -b tagged3i "$GOOD"
+commit_file tagged3i.txt "nothing wrong with this line" "tagged3i: a clean commit ahead of main"
+run_push 0 green-3i-branch origin tagged3i
+tag_text r3i "$GOOD" "see $PRIVATE_PATH for the note"; tag_text clean3i "$GOOD" "a clean note"
+git -C "$W" replace "$(git -C "$W" rev-parse refs/tags/r3i)" "$(git -C "$W" rev-parse refs/tags/clean3i)" || bad "red-replaced-tag: the fixture's replace ref was not made"
+run_push 1 red-replaced-tag origin refs/tags/r3i
+expect_out red-replaced-tag "private-record path"
+tag_absent red-replaced-tag r3i
+git -C "$W" checkout -q -b repl3i "$GOOD"
+commit_file repl3i.txt "nothing wrong with this line" "see $PRIVATE_PATH for the note"
+REPL3I=$(git -C "$W" rev-parse HEAD)
+git -C "$W" replace "$REPL3I" "$(git -C "$W" commit-tree "HEAD^{tree}" -p "$GOOD" -m "a clean message")" || bad "red-replaced-commit: the fixture's replace ref was not made"
+run_push 1 red-replaced-commit origin repl3i
+expect_out red-replaced-commit "private-record path"
+[ -z "$(remote_tip repl3i)" ] || bad "red-replaced-commit: THE REF REACHED THE REMOTE"
+git -C "$W" replace -d "$REPL3I" "$(git -C "$W" rev-parse refs/tags/r3i)" >/dev/null
+note "ARM 3i-name  a private path in the NAME of a ref               expect 1"
+git -C "$W" checkout -q -f tagged3i
+for pair in "light:HEAD:refs/tags/$PRIVATE_PATH" "note:refs/tags/clean3i:refs/tags/$PRIVATE_PATH" "branch:HEAD:refs/heads/$PRIVATE_PATH" "known:$GOOD:refs/heads/$PRIVATE_PATH" \
+            "alone:HEAD:refs/heads/$ROOTLESS_PATH" "merge:HEAD:refs/heads/a/$ROOT_WORD"; do   # the last two: only the name by itself, and only the name after an owner's, are refused
+  label="red-name-${pair%%:*}"; spec=${pair#*:}
+  run_push 1 "$label" origin "$spec"
+  expect_out "$label" "the name of the pushed ref"
+  git -C "$REMOTE" rev-parse --verify --quiet "${spec#*:}" >/dev/null && bad "$label: THE NAME REACHED THE REMOTE"
+  git -C "$REMOTE" update-ref -d "${spec#*:}" 2>/dev/null
+done
+note "ARM 3i-name-gone  such a ref is deleted at the remote (control) expect 0"
+git -C "$REMOTE" update-ref "refs/heads/$PRIVATE_PATH" "$GOOD"
+run_push 0 green-name-delete origin ":refs/heads/$PRIVATE_PATH"
+[ -z "$(remote_tip "$PRIVATE_PATH")" ] || bad "green-name-delete: the ref is still there"
+note "ARM 3i-tree  a clean tag, the working tree is not clean        expect 0"
+mv "$W/seed.txt" "$SBX/seed.away"
+tag_text moved3i HEAD "a clean note"
+run_push 0 green-tree-moved origin refs/tags/moved3i
+expect_out green-tree-moved "text of the annotated tag"
+mv "$SBX/seed.away" "$W/seed.txt"
+printf 'the talk is at https://%s/chat/0123456789abcdef\n' "$CHAT_HOST" >> "$W/seed.txt"
+tag_text edit3i HEAD "a clean note"
+run_push 0 green-tree-edit origin refs/tags/edit3i
+expect_out green-tree-edit "text of the annotated tag"
+git -C "$W" checkout -q -- seed.txt
+note "ARM 3i-tools  the refs, a message or a range could not be read expect 1"
+git -C "$W" checkout -q -b tools3i "$GOOD"
+commit_file tools3i.txt "nothing wrong with this line" "tools3i: a trailer in the message
+
+${TRAILER_KEY}: 0123456789abcdef"
+mkdir -p "$SBX/no-tmp"; printf '#!/bin/sh\necho "%s/no-such-directory/file"\n' "$SBX" > "$SBX/no-tmp/mktemp"; chmod +x "$SBX/no-tmp/mktemp"
+REAL_PATH=$PATH; PATH="$SBX/no-tmp:$REAL_PATH"; git -C "$W" push origin tools3i > "$OUT" 2>&1; rc=$?; PATH=$REAL_PATH
+if [ "$rc" -eq 1 ]; then printf '  ok   %-22s exit=%s (expected 1)\n' red-no-temp-file "$rc"; else printf '  FAIL %-22s exit=%s expected=1\n' red-no-temp-file "$rc"; fail=$((fail + 1)); fi
+expect_out red-no-temp-file "the list of pushed refs could not be kept"
+[ -z "$(remote_tip tools3i)" ] || { bad "red-no-temp-file: THE REF REACHED THE REMOTE"; git -C "$REMOTE" update-ref -d refs/heads/tools3i; }
+git -C "$W" update-ref -d refs/remotes/origin/tools3i
+LINE3I="refs/heads/tools3i $(git -C "$W" rev-parse HEAD) refs/heads/tools3i $(printf '%040d' 0)"
+drive_hook 1 red-no-message '"log -1 --format=%B"*' "$LINE3I"
+expect_out red-no-message "could not be read for a session trailer"
+drive_hook 1 red-no-range '"rev-list "[0-9a-f]*..*' "$LINE3I"
+expect_out red-no-range "could not be listed"
+drive_hook 1 red-tools-control '' "$LINE3I"
+expect_out red-tools-control "session trailer/URL in its message"
+git -C "$W" checkout -q main
+git -C "$W" branch -q -D tagged3i repl3i tools3i
+git -C "$W" tag -d r3i clean3i moved3i edit3i >/dev/null
+
+# ── ARM 23 ── WHAT ORIGIN HOLDS NOW, NOT WHAT THIS CLONE LAST FETCHED (kent's drive on #38 is 23q-tags; the arms carry the numbers of saltbench's
+#   prover, row 336). origin's main held a leaking commit under a release tag, and this clone fetched both. Then the commit was purged: main rewritten,
+#   the tag deleted, the objects pruned. refs/remotes/origin/main still names the commit here, and a hook that asks THAT what is public already
+#   lets it back out by each way below. After a fetch the same push is read (23k). A deletion publishes nothing (23t).
+note "ARM 23  a purged commit, pushed from a clone that has not fetched"
+commit_file purged23.txt "the record is at $PRIVATE_PATH" "main: a commit that is purged later"
+MAIN23=$(git -C "$W" rev-parse HEAD)
+tag_text v23 HEAD "release one"
+run_push 0 leak-reaches-main-23 --no-verify origin main refs/tags/v23
+NEW23=$(git -C "$REMOTE" -c user.name=other -c user.email=other@example.invalid commit-tree "$GOOD^{tree}" -p "$GOOD" -m "main: written again without it") || NEW23=
+git -C "$REMOTE" update-ref refs/heads/other23 "$GOOD"
+purge23() { # no ref of the remote reaches the commit, its main is the rewritten one, and the object is gone
+  for _r in $(git -C "$REMOTE" for-each-ref --contains "$MAIN23" --format='%(refname)' 2>/dev/null); do git -C "$REMOTE" update-ref -d "$_r"; done
+  git -C "$REMOTE" update-ref refs/heads/main "$NEW23"
+  git -C "$REMOTE" reflog expire --expire=now --all; git -C "$REMOTE" gc -q --prune=now
+  if git -C "$REMOTE" cat-file -e "$MAIN23" 2>/dev/null; then bad "ARM 23 fixture: the purged commit is still on the remote"; fi
+}
+purge23
+[ -n "$NEW23" ] && [ "$(git -C "$W" rev-parse refs/remotes/origin/main)" = "$MAIN23" ] || bad "ARM 23 fixture: the clone is not stale"
+stays_out() { # <label>
+  if git -C "$REMOTE" cat-file -e "$MAIN23" 2>/dev/null; then bad "$1: THE PURGED COMMIT IS BACK ON THE REMOTE"; purge23
+  else printf '       +   %s: the purged commit is not on the remote\n' "$1"; fi
+}
+stale_push() { # <label> <push args...>
+  _l=$1; shift
+  run_push 1 "$_l" "$@"
+  expect_out "$_l" "is not what this clone last fetched"
+  stays_out "$_l"
+  git -C "$W" update-ref refs/remotes/origin/main "$MAIN23"   # a push that landed has moved it
+}
+note "ARM 23q-tags  every tag of the clone, the release tag with it  expect 1"
+stale_push red-23q-tags --tags origin
+note "ARM 23j  the old main, forced                                  expect 1"
+stale_push red-23j-rewritten -f origin main
+note "ARM 23s  the old main, forced to origin by its path            expect 1"
+stale_push red-23s-by-path -f "$REMOTE" main
+note "ARM 23p  the commit as a new branch                            expect 1"
+stale_push red-23p-new-branch origin main:refs/heads/new23p
+note "ARM 23o  the commit on a branch origin has                     expect 1"
+stale_push red-23o-other-branch origin main:refs/heads/other23
+git -C "$REMOTE" update-ref refs/heads/other23 "$GOOD"
+note "ARM 23q  the commit under a new tag, light and annotated       expect 1"
+git -C "$W" tag light23; stale_push red-23q-light origin refs/tags/light23
+tag_text note23 HEAD "a clean note"; stale_push red-23q-note origin refs/tags/note23
+note "ARM 23m  main is gone from the remote                          expect 1"
+git -C "$REMOTE" update-ref -d refs/heads/main
+stale_push red-23m-gone origin main
+git -C "$REMOTE" update-ref refs/heads/main "$NEW23"
+note "ARM 23t  a deletion from the same clone (control)              expect 0"
+run_push 0 green-23t-delete origin :refs/heads/other23
+[ -z "$(remote_tip other23)" ] || bad "green-23t-delete: the branch is still there"
+note "ARM 23k  after a fetch the same pushes are read                expect 1"
+git -C "$W" fetch -q origin
+run_push 1 red-23k-main -f origin main
+expect_out red-23k-main "private-record path"
+stays_out red-23k-main
+run_push 1 red-23k-tags --tags origin
+expect_out red-23k-tags "private-record path"
+stays_out red-23k-tags
+note "ARM 23l  main moved back by a clone that has fetched           expect 0"
+run_push 0 green-23l-rewind -f origin "$GOOD:refs/heads/main"
+[ "$(remote_tip main)" = "$GOOD" ] || bad "green-23l-rewind: the remote ref did not move"
+git -C "$REMOTE" update-ref refs/heads/main "$GOOD"; git -C "$W" fetch -q origin
+git -C "$W" reset -q --hard "$GOOD"
+git -C "$W" tag -d v23 light23 note23 >/dev/null
+
+# 23u: somebody else pushed to main since this clone fetched. MOVED ON is not rewritten: a clean push passes, and the look at origin leaves no trace
+#   here (a --force-with-lease means what it meant).
+note "ARM 23u  main moved on at origin, this clone has not fetched   expect 0"
+ON23U=$(git -C "$REMOTE" -c user.name=other -c user.email=other@example.invalid commit-tree "$GOOD^{tree}" -p "$GOOD" -m "main: somebody else's commit") || ON23U=
+git -C "$REMOTE" update-ref refs/heads/main "$ON23U"
+if [ -z "$ON23U" ] || git -C "$W" cat-file -e "$ON23U" 2>/dev/null; then bad "ARM 23u fixture: main did not move on, or the clone has the commit"; fi
+git -C "$W" checkout -q -b on23u
+commit_file on23u.txt "nothing wrong with this line" "on23u: a clean commit"
+FH23U=$(cksum < "$W/.git/FETCH_HEAD")
+run_push 0 green-23u-moved-on origin on23u
+expect_out green-23u-moved-on "1 commit(s) scanned"
+[ "$(git -C "$W" rev-parse refs/remotes/origin/main)" = "$GOOD" ] || bad "green-23u-moved-on: the hook MOVED refs/remotes/origin/main"
+[ "$(cksum < "$W/.git/FETCH_HEAD")" = "$FH23U" ] || bad "green-23u-moved-on: the hook wrote FETCH_HEAD"
+git -C "$REMOTE" update-ref refs/heads/main "$GOOD"
+
+# 23i: origin/HEAD names a branch this clone does not have. The default branch is then looked for, or neither the merge-base nor the look at origin has one.
+note "ARM 23i  origin/HEAD names a branch that is gone               expect 0"
+git -C "$W" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone
+git -C "$W" checkout -q -b dangle23 "$GOOD"
+commit_file dangle23.txt "nothing wrong with this line" "dangle23: a clean commit"
+run_push 0 green-23i-dangling origin dangle23
+expect_out green-23i-dangling "merge-base with refs/remotes/origin/main"
+git -C "$W" symbolic-ref --delete refs/remotes/origin/HEAD
+
+# 23w: the leak was removed from ANOTHER branch of origin, on a history that never met main. Main is as it was, so nothing says "stale": the
+#   commits are listed against the tips origin has, and the leak is read.
+note "ARM 23w  a commit removed from a branch that never met main    expect 1"
+git -C "$W" checkout -q --orphan orph23
+git -C "$W" commit -q --no-verify -m "orph23: a root"
+commit_file orph23.txt "the record is at $PRIVATE_PATH" "orph23: a leak"
+run_push 0 leak-reaches-orph23 --no-verify origin orph23
+git -C "$REMOTE" update-ref refs/heads/orph23 "$(git -C "$W" rev-parse orph23~1)"
+run_push 1 red-23w-orphan origin orph23:refs/heads/orph23-again
+expect_out red-23w-orphan "private-record path"
+[ -z "$(remote_tip orph23-again)" ] || bad "red-23w-orphan: THE REF REACHED THE REMOTE"
+
+# 23x: a push to ANOTHER remote is judged by origin's refs, and its receipt says so; when origin cannot be asked, by this clone's copy of them, and
+#   its receipt says that. A push to origin that cannot ask origin is refused (git asks first, so the hook is started directly).
+note "ARM 23x  the push goes to another remote                       expect 0"
+git -C "$W" checkout -q dangle23
+git init -q --bare "$SBX/second.git"
+run_push 0 green-23x-second "$SBX/second.git" dangle23
+expect_out green-23x-second "judged by origin's refs"
+git -C "$W" remote set-url origin "$SBX/nowhere.git"
+run_push 0 green-23x-unasked "$SBX/second.git" dangle23:refs/heads/again
+expect_out green-23x-unasked "origin could not be asked"
+note "ARM 23x-origin  origin cannot be asked, the push is for origin expect 1"
+drive_hook 1 red-23x-origin '' "refs/heads/dangle23 $(git -C "$W" rev-parse dangle23) refs/heads/dangle23 $(printf '%040d' 0)"
+expect_out red-23x-origin "origin could not be asked"
+git -C "$W" remote set-url origin "$REMOTE"
+git -C "$W" checkout -q main
+git -C "$W" branch -q -D on23u dangle23 orph23
 
 # ── ARM 4 ── a private-record path in a COMMIT MESSAGE.
 note "ARM 4  private path in a commit MESSAGE                       expect 1"
@@ -578,7 +785,8 @@ if [ "$fail" -eq 0 ]; then
   note "  a clean rewind among them; 3 distinct leak shapes (message path, added-line path,"
   note "  session trailer) are each REFUSED with the remote ref unmoved; a delete"
   note "  is allowed; and the mutation control lands the same commit with the hook"
-  note "  bypassed, so the refusals are attributable to the hook."
+  note "  bypassed, so the refusals are attributable to the hook. A commit that was"
+  note "  purged at the remote stays out when a clone that has not fetched pushes it."
   exit 0
 fi
 note "prove_pre_push: FAILED ($fail arm(s))"
