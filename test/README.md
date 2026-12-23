@@ -1,47 +1,55 @@
-# Sample testbench for a Tiny Tapeout project
+# Testbench for `tt_um_saltworks_ndf_c32`
 
-This is a sample testbench for a Tiny Tapeout project. It uses [cocotb](https://docs.cocotb.org/en/stable/) to drive the DUT and check the outputs.
-See below to get started or for more information, check the [website](https://tinytapeout.com/hdl/testing/).
+Four smoke tests, written with [cocotb](https://docs.cocotb.org/en/stable/), for the submitted
+top module. [`tb.v`](tb.v) holds the module and [`test.py`](test.py) drives it. The tests check that
 
-## Setting up
+- `uio_oe` holds its constant, `10110011`;
+- the pins `uio_out[1:0]` change within eight cycles;
+- those pins read 0 or 1 just after one early `sof` pulse;
+- `uo_out` changes within sixteen cycles.
 
-1. Edit [Makefile](Makefile) and modify `PROJECT_SOURCES` to point to your Verilog files.
-2. Edit [tb.v](tb.v) and replace `tt_um_example` with your module name.
+They do not model a memory host, and they check no address and no result. They send no packet:
+the packet pin, `uio_in[2]`, stays low. So they say nothing about the MAC cells, and they could not
+see the second erratum in [`docs/info.md`](../docs/info.md).
 
-## How to run
+## RTL
 
-To run the RTL simulation:
-
-```sh
-make -B
-```
-
-To run gatelevel simulation, first harden your project and copy `../runs/wokwi/results/final/verilog/gl/{your_module_name}.v` to `gate_level_netlist.v`.
-
-Then run:
+You need Icarus Verilog and Python. CI uses Python 3.11.
 
 ```sh
-make -B GATES=yes
+pip install -r requirements.txt
+make
 ```
 
-If you wish to save the waveform in VCD format instead of FST format, edit tb.v to use `$dumpfile("tb.vcd");` and then run:
+The two blocks emitted from Lean are built from sky130 cells. [`sky130_models.v`](sky130_models.v)
+gives a simulation model of each of the six cells they use, so this run needs no PDK.
+
+## Gate-level netlist
+
+This run needs two things that the repository does not hold: the netlist, copied to
+`test/gate_level_netlist.v`, and the sky130 PDK, with `PDK_ROOT` set to the directory that
+holds `sky130A/`.
 
 ```sh
-make -B FST=
+make GATES=yes
 ```
 
-This will generate `tb.vcd` instead of `tb.fst`.
+The netlist must have power pins. For the submitted design it is
+`projects/tt_um_saltworks_ndf_c32/tt_um_saltworks_ndf_c32.v` in
+[TinyTapeout/tinytapeout-sky-26c](https://github.com/TinyTapeout/tinytapeout-sky-26c).
 
-## How to view the waveform file
+## Results and waveforms
 
-Using GTKWave
+Each run writes `results.xml`, where a failed test is marked `failure`, and the waveform
+`tb.vcd`. To look at the waveform:
 
 ```sh
-gtkwave tb.fst tb.gtkw
+gtkwave tb.vcd tb.gtkw
 ```
 
-Using Surfer
+or `surfer tb.vcd`.
 
-```sh
-surfer tb.fst
-```
+## In CI
+
+The `test` workflow makes the RTL run on every push. The `gl_test` job of the `gds` workflow
+makes the gate-level run on the netlist that the same workflow run produced.
