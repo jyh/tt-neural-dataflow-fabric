@@ -708,10 +708,16 @@ run_push 1 red-23x-address "file://$REMOTE/" dangle23:refs/heads/address
 expect_out red-23x-address "origin could not be asked"
 [ -z "$(remote_tip address)" ] || { bad "red-23x-address: THE REF REACHED THE REMOTE"; git -C "$REMOTE" update-ref -d refs/heads/address; }
 git -C "$W" config --unset remote.origin.pushurl
-eval "$(sed -n '/^place() {/p' "$HOOK")"   # the hook's own line: one place, spelled in seven ways, and three that are other places
-for u in https://github.com/Owner/repo.git https://github.com/owner/repo https://user:key@github.com/owner/repo/ git@github.com:owner/repo.git ssh://git@github.com/owner/repo.git git+ssh://git@GitHub.com/owner/repo github.com:owner/repo; do
+eval "$(sed -n '/^place() {/,/^}/p' "$HOOK")"   # the hook's own function: one place, spelled in nine ways, and five that are other places
+for u in ssh://git@github.com:22/owner/repo.git https://github.com:443/owner/repo https://github.com/Owner/repo.git https://github.com/owner/repo https://user:key@github.com/owner/repo/ git@github.com:owner/repo.git ssh://git@github.com/owner/repo.git git+ssh://git@GitHub.com/owner/repo github.com:owner/repo; do
   [ "$(place "$u" 2>/dev/null)" = github.com/owner/repo ] || bad "red-23x-address: $u is not read as the place it names"; done
-for u in https://github.com/owner/repo2 https://example.com/owner/repo /srv/owner/repo.git; do [ "$(place "$u" 2>/dev/null)" = github.com/owner/repo ] && bad "red-23x-address: $u is read as another place"; done
+for u in https://github.com/owner/repo2 https://example.com/owner/repo /srv/owner/repo.git ssh://git@github.com:2222/owner/repo.git git@github.com:22/owner/repo.git; do [ "$(place "$u" 2>/dev/null)" = github.com/owner/repo ] && bad "red-23x-address: $u is read as another place"; done
+# on this disk a place is its directory: git finds `one` at one.git when nothing else is there, and `two` beside two.git is another repository
+mkdir -p "$SBX/pl/one.git" "$SBX/pl/two.git" "$SBX/pl/two"; ln -s one.git "$SBX/pl/link"
+for u in "$SBX/pl/one" "$SBX/pl/one.git/" "file://$SBX/pl/one.git" "$SBX/pl/link"; do
+  [ "$(place "$u" 2>/dev/null)" = "$(place "$SBX/pl/one.git" 2>/dev/null)" ] || bad "red-23x-address: ${u#"$SBX/"} is not read as the directory it names"; done
+[ "$(place "$SBX/pl/two" 2>/dev/null)" != "$(place "$SBX/pl/two.git" 2>/dev/null)" ] || bad "red-23x-address: two and two.git, both there, are read as one place"
+[ "$(place "$SBX/pl/Gone.git" 2>/dev/null)" != "$(place "$SBX/pl/gone" 2>/dev/null)" ] || bad "red-23x-address: two places that are not there are read as one"
 git -C "$W" remote set-url origin "$REMOTE"
 note "ARM 23x-list  what origin has could not be read                expect 1"
 drive_hook 1 red-23x-list '"cat-file --batch-check"*' "refs/heads/dangle23 $(git -C "$W" rev-parse dangle23) refs/heads/dangle23 $(printf '%040d' 0)"
@@ -729,7 +735,8 @@ drive_hook 1 red-23r-no-base '"commit-tree "*"before the first commit"*' "refs/h
 expect_out red-23r-no-base "the empty commit to read it against could not be made"
 
 # 23n: THE CLONE KNOWS NO DEFAULT BRANCH OF ORIGIN: it holds one branch alone, or the default has another name and origin/HEAD is not set (23n-trunk).
-#   The branches that it does hold are asked after instead, or what origin has now is unknown here and nothing says "stale".
+#   The branches that it does hold are asked after instead, or what origin has now is unknown here and nothing says "stale". They are other people's
+#   branches too, so one that went stale refuses only the push that carries what origin removed (23n-peer).
 git -C "$W" checkout -q -b dev23n "$GOOD"
 commit_file dev23n.txt "nothing wrong with this line" "dev23n: a clean commit"
 W23=$W
@@ -761,7 +768,7 @@ hooked_clone "$SBX/pair.git" --single-branch -b dev23n
 moves_on "$SBX/pair.git" main; moves_on "$SBX/pair.git" dev23n
 no_default 23n-single "$SBX/pair.git"
 note "ARM 23n-purged  its branch was written again at origin         expect 1"
-git -C "$SBX/pair.git" update-ref refs/heads/dev23n "$GOOD"
+git -C "$SBX/pair.git" update-ref refs/heads/dev23n "$GOOD"; git -C "$SBX/pair.git" update-ref -d refs/heads/topic23n   # the last branch there that held it
 run_push 1 red-23n-purged origin dev23n:refs/heads/dev23n-again
 expect_out red-23n-purged "is not what this clone last fetched"
 git -C "$SBX/pair.git" rev-parse --verify --quiet refs/heads/dev23n-again >/dev/null && bad "red-23n-purged: THE REF REACHED THE REMOTE"
@@ -772,6 +779,47 @@ git -C "$W" symbolic-ref --delete refs/remotes/origin/HEAD 2>/dev/null
 [ -n "$(git -C "$W" for-each-ref refs/remotes/origin/trunk)" ] && [ -z "$(git -C "$W" for-each-ref refs/remotes/origin/HEAD)" ] || bad "ARM 23n-trunk fixture: not a clone with a trunk and no origin/HEAD"
 moves_on "$SBX/trunk.git" trunk
 no_default 23n-trunk "$SBX/trunk.git"
+# 23n-peer: that clone holds a branch of somebody else, which origin has deleted (it was merged) or written again (it was rebased). No fault of
+#   this push: one that carries nothing of it goes through, read like any other. One that would bring back what origin removed is refused, as 23n-purged is.
+peers() { # a fresh clone without a default branch, that holds the tip of `peer`; $1: what then becomes of it at origin (gone, rebased, merged)
+  git -C "$SBX/trunk.git" update-ref refs/heads/trunk "$GOOD"; git -C "$SBX/trunk.git" update-ref refs/heads/peer "$GOOD"; moves_on "$SBX/trunk.git" peer
+  git -C "$SBX/trunk.git" update-ref refs/heads/peer2 "$GOOD"; moves_on "$SBX/trunk.git" peer2   # a second one, deleted too: each of them is asked after
+  hooked_clone "$SBX/trunk.git" -b trunk; git -C "$W" symbolic-ref --delete refs/remotes/origin/HEAD 2>/dev/null
+  PEER=$(git -C "$W" rev-parse --verify --quiet refs/remotes/origin/peer) && [ "$PEER" != "$GOOD" ] || bad "ARM 23n-peer fixture: the clone does not hold peer"
+  git -C "$SBX/trunk.git" update-ref -d refs/heads/peer2
+  case "$1" in
+    gone) git -C "$SBX/trunk.git" update-ref -d refs/heads/peer ;;
+    rebased) moves_on "$SBX/trunk.git" trunk; git -C "$SBX/trunk.git" update-ref refs/heads/peer trunk; moves_on "$SBX/trunk.git" peer ;;
+    merged) git -C "$SBX/trunk.git" update-ref refs/heads/trunk peer; moves_on "$SBX/trunk.git" trunk; git -C "$SBX/trunk.git" update-ref -d refs/heads/peer ;;
+  esac
+}
+off_peer() { [ -z "$(git -C "$SBX/trunk.git" for-each-ref "refs/heads/$2")" ] || { bad "$1: THE REF REACHED THE REMOTE"; git -C "$SBX/trunk.git" update-ref -d "refs/heads/$2"; }; }
+for how in gone rebased; do
+  note "ARM 23n-peer-$how  another branch of origin: a clean push, a leak, the old peer   expect 0, 1, 1"
+  peers "$how"; git -C "$W" checkout -q -b "clean-$how" "$GOOD"; commit_file mine.txt "nothing wrong with this line" "clean-$how: a clean commit"
+  run_push 0 "green-23n-peer-$how" origin "clean-$how"
+  expect_out "green-23n-peer-$how" "1 commit(s) scanned"
+  commit_file mine2.txt "the record is at $PRIVATE_PATH" "clean-$how: a clean message over a dirty line"
+  run_push 1 "red-23n-peer-$how-leak" origin "HEAD:refs/heads/leak-$how"
+  expect_out "red-23n-peer-$how-leak" "private-record path"
+  off_peer "red-23n-peer-$how-leak" "leak-$how"
+  git -C "$W" checkout -q -b "back-$how" "$PEER"; commit_file mine3.txt "nothing wrong with this line" "back-$how: on top of what origin removed"
+  run_push 1 "red-23n-peer-$how-back" origin "back-$how"
+  expect_out "red-23n-peer-$how-back" "is not what this clone last fetched"
+  off_peer "red-23n-peer-$how-back" "back-$how"
+  git -C "$W" fetch -q --prune origin
+  run_push 0 "green-23n-peer-$how-pruned" origin "back-$how"
+done
+note "ARM 23n-peer-merged  origin deleted it after its merge: work on top of it   expect 0"
+peers merged; git -C "$W" checkout -q -b on-merged "$PEER"; commit_file mine.txt "nothing wrong with this line" "on-merged: a clean commit"
+run_push 0 green-23n-peer-merged origin on-merged
+expect_out green-23n-peer-merged "1 commit(s) scanned"
+note "ARM 23n-peer-tools  what the push shares with the old peer could not be read   expect 1, 1"
+peers gone; git -C "$W" checkout -q -b tools23n "$GOOD"; commit_file mine.txt "nothing wrong with this line" "tools23n: a clean commit"
+drive_hook 1 red-23n-peer-base '"merge-base --all "*' "refs/heads/tools23n $(git -C "$W" rev-parse HEAD) refs/heads/tools23n $(printf '%040d' 0)"
+expect_out red-23n-peer-base "is not what this clone last fetched"
+drive_hook 1 red-23n-peer-list '"rev-list --stdin"*' "refs/heads/tools23n $(git -C "$W" rev-parse HEAD) refs/heads/tools23n $(printf '%040d' 0)"
+expect_out red-23n-peer-list "is not what this clone last fetched"
 W=$W23
 git -C "$W" checkout -q main
 git -C "$W" branch -q -D root23r dev23n
