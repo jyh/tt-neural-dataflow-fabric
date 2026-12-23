@@ -37,8 +37,13 @@
 # in words with the range in it.
 set -u
 
+# The objects are read as they are SENT: a replace ref of this clone puts another object in the place of the one the push
+# carries, for git here and for the gates (ARM 3i-replace).
+export GIT_NO_REPLACE_OBJECTS=1
+
 ZERO=0000000000000000000000000000000000000000
 GATE=scripts/check_private_paths.py
+TRAILERS=scripts/check_commit_trailers.py
 
 # Interpreter chosen by EXECUTION, never by `command -v` -- on Windows the Store
 # ships an app-execution-alias stub named `python3` that is on PATH, answers the
@@ -55,12 +60,43 @@ if [ -z "$PY" ]; then
 fi
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=.
-if [ ! -f "$ROOT/$GATE" ]; then
-  echo "pre-push REFUSED: $GATE is not in this working tree." >&2
+for g in "$GATE" "$TRAILERS"; do
+  [ -f "$ROOT/$g" ] && continue
+  echo "pre-push REFUSED: $g is not in this working tree." >&2
   echo "  This hook derives its verdict from that gate and will not guess it." >&2
   echo "  (core.hooksPath is repo-global while .githooks/ is branch-local, so a" >&2
   echo "   checkout of a branch predating the gate lands exactly here.)" >&2
   exit 1
+done
+
+# EVERY PUSH IS JUDGED BY ORIGIN's REFS, whichever remote it goes to: origin is the public forge, and what it has is public already. A push
+#   elsewhere says so in its receipt (ARM 23x). $1, the remote's name, is never printed: it can be a URL.
+#   A push that names origin by its ADDRESS is a push to origin, however the address is written (ARM 23x-address).
+#   LIMIT: a mirror of origin, or an old address of it, that this clone's origin does not name is "elsewhere".
+#   A path on this disk is its directory, so a repository beside its namesake with .git is another place; the usual port of an address says nothing.
+place() {
+  case "$1" in
+    file://localhost/*) p=${1#file://localhost} ;;
+    file://*) p=${1#file://} ;;
+    *://*) p= ;;
+    *) p=$1; case "${p%%/*}" in *:*) p= ;; esac ;;   # git's own rule: a colon before the first slash is host:path, anything else is a path
+  esac
+  if [ -n "$p" ]; then
+    case "$p" in /*) ;; *) p=./$p ;; esac
+    [ -d "$p" ] || p=${p%/}.git; ( cd "$p" 2>/dev/null && pwd -P ) || printf '%s\n' "$1"
+  else
+    printf '%s\n' "$1" | tr 'A-Z' 'a-z' | sed -e 's#^git+ssh://#ssh://#' -e 's#^ssh+git://#ssh://#' \
+      -e 's#^\(ssh://[^/]*\):22/#\1/#' -e 's#^\(https://[^/]*\):443/#\1/#' -e 's#^\(http://[^/]*\):80/#\1/#' \
+      -e 's#^[a-z+]*://##' -e 's#^[^/@]*@##' -e 's#^\([^/:]*\):#\1/#' -e 's#/*$##' -e 's#\.git$##'
+  fi
+}
+BRNOTE=
+if [ -n "${1:-}" ] && [ "$1" != origin ]; then
+  BRNOTE=" [judged by origin's refs: what origin has is public already and was not read again]"
+  TO=$(place "${2:-$1}")
+  while IFS= read -r u; do [ -n "$u" ] && [ "$(place "$u")" = "$TO" ] && BRNOTE=; done <<EOF
+$(git remote get-url --all origin 2>/dev/null; git remote get-url --push --all origin 2>/dev/null)
+EOF
 fi
 
 # origin's default branch, for the base of a ref origin does not yet have.
@@ -68,7 +104,8 @@ fi
 #   merge-base was then the decoy's commit and it went unscanned (prove_pre_push.sh ARM 3b-loop).
 default_remote_branch() {
   d=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null)
-  if [ -n "${d:-}" ]; then printf '%s\n' "$d"; return 0; fi
+  # an origin/HEAD that names a branch this clone does not have answers nothing: the loop is asked then (ARM 23i)
+  if [ -n "${d:-}" ] && git rev-parse --verify --quiet "$d" >/dev/null 2>&1; then printf '%s\n' "$d"; return 0; fi
   for b in refs/remotes/origin/main refs/remotes/origin/master; do
     if git rev-parse --verify --quiet "$b" >/dev/null 2>&1; then
       printf '%s\n' "$b"; return 0
@@ -81,9 +118,89 @@ default_remote_branch() {
 # commands that inherit this stdin, and a consumer inside the loop would eat the
 # refs it has not read yet -- silently checking fewer refs than were pushed.
 TMPIN=$(mktemp) || { echo "pre-push REFUSED: mktemp failed." >&2; exit 1; }
-cleanup() { [ -n "${TMPIN:-}" ] && rm -f -- "$TMPIN"; }
+TMPTAG=; TIPS=; PUBLIC=
+cleanup() { for t in "${TMPIN:-}" "${TMPTAG:-}" "${TIPS:-}" "${PUBLIC:-}"; do [ -n "$t" ] && rm -f -- "${t:?}"; done; }
 trap cleanup EXIT
-cat > "$TMPIN"
+TMPTAG=$(mktemp) && TIPS=$(mktemp) && PUBLIC=$(mktemp) || { echo "pre-push REFUSED: mktemp failed." >&2; exit 1; }
+cat > "$TMPIN" || { echo "pre-push REFUSED: the list of pushed refs could not be kept, so nothing can be read." >&2; exit 1; }
+
+# WHAT ORIGIN HAS NOW, asked ONCE, before any ref is judged (saltbench row 336). "Does origin have this commit already?" was answered from this
+#   clone's refs/remotes/origin/*. After a purge those still name the removed commits, so a clone that had not fetched could push them back: as
+#   main, as another branch, under a tag, by path or URL (ARM 23). Now:
+#     a commit is public when a tip that origin has NOW reaches it;
+#     when origin's default branch no longer holds this clone's copy of it (rewritten, taken back, gone), nothing is pushed before a fetch.
+#   MOVED ON (somebody else pushed) is not that: the new tip is fetched as an object, no ref of this clone is written, and the push goes on (ARM 23u).
+#   A clone that knows no default branch (it holds one branch alone; or the default is no main or master, and origin/HEAD is not set) asks after each
+#   branch of origin that it holds (ARM 23n). One that origin deleted or wrote again refuses only a push that carries a commit of it that no tip of
+#   origin reaches now: a merged or rebased branch of somebody else is no fault of any other push (ARM 23n-peer).
+#   LIMITS: a commit that only a ref outside refs/heads/ holds at origin (a tag, a pull request) is read again, which refuses too much, never too
+#   little. Origin is asked on every push, to another remote too, and the push waits as long as git does for an answer; a push to origin whose FETCH
+#   address does not answer is refused, though its push address may.
+STALE=; GONE=
+stale() { printf '%s\n' "$1 on origin is not what this clone last fetched, and does not hold it any more (origin has ${2:-no such branch})"; }
+DEF=$(default_remote_branch) || DEF=
+if git ls-remote --heads origin < /dev/null > "$TIPS" 2>/dev/null; then
+  for ref in ${DEF:-$(git for-each-ref --format='%(refname)' refs/remotes/origin/)}; do   # no ref name holds a space or a glob
+    ATORIGIN=refs/heads/${ref#refs/remotes/origin/}
+    COPY=$(git rev-parse --verify --quiet "$ref")
+    TIP=$(awk -v r="$ATORIGIN" '$2 == r { print $1 }' "$TIPS")
+    [ "$TIP" = "$COPY" ] && continue
+    git cat-file -e "$TIP" 2>/dev/null \
+      || git -c gc.auto=0 -c maintenance.auto=false fetch -q --no-tags --no-write-fetch-head --refmap= origin "$ATORIGIN" < /dev/null > /dev/null 2>&1
+    git merge-base --is-ancestor "$COPY" "$TIP" 2>/dev/null && continue
+    if [ -n "$DEF" ]; then STALE=$(stale "$ATORIGIN" "$TIP"); else GONE="$GONE $COPY:$ATORIGIN:$TIP"; fi   # no ref name holds a colon
+  done
+elif [ -n "$BRNOTE" ]; then
+  git for-each-ref --format='%(objectname)%09%(refname)' refs/remotes/origin/ > "$TIPS"
+  BRNOTE="$BRNOTE [origin could not be asked what it has now: this clone's copy of its refs was believed]"
+else
+  STALE="origin could not be asked what it has now"
+fi
+# "^<sha>" for each of those tips that is a commit of this repository
+cut -f1 "$TIPS" > "$TMPTAG" && git cat-file --batch-check='%(objectname) %(objecttype)' < "$TMPTAG" > "$TIPS" \
+  && sed -n 's/^\([0-9a-f]*\) commit$/^\1/p' "$TIPS" > "$PUBLIC" \
+  || { echo "pre-push REFUSED: what origin has now could not be read, so nothing can be judged by it." >&2; exit 1; }
+new_to_origin() { { printf '%s\n' "$1"; cat "$PUBLIC"; } | git rev-list --stdin; }   # the commits of $1 that no tip of origin reaches, newest first
+
+# read_text <what it is> <commit>: 0 = what $TMPTAG holds is clean.
+# An annotated tag is an object with a text of its own, and no range of commits holds it (ARM 3e); nor is the NAME of a ref in any commit (ARM
+# 3i-name). The paths gate reads commit messages, so the text is handed to it as one: a commit object that nothing names and nothing pushes, on the
+# given commit, with its tree, so that the text is all it adds. A step that fails refuses: grep says "nothing" with 1 and "I could not look" with 2
+# (ARM 3e-tools). The trailer gate knows more session shapes than the grep here, and no CI job reads a tag, so they are asked here or nowhere (ARM
+# 3e-shapes). Its own scan() is called on the text alone: started as a program it also reads every tracked file of the working tree, and a clean tag
+# was refused for an edit nobody had committed (ARM 3i-tree). A text that holds a gate's own record mark is refused: the gate would cut it there and
+# drop the rest (ARM 3e-mark).
+TEXT_SCAN='import importlib.util, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("trailer_gate", sys.argv[1])
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+with open(sys.argv[2], encoding="utf-8", errors="replace") as fh:
+    text = fh.read()
+found = gate.scan([("text", text)])
+for _, what, line in found:
+    print("pre-push REFUSED: " + sys.argv[3] + " carries " + what + " (line " + str(line) + " of the text).", file=sys.stderr)
+print("trailer shapes read: " + str(len(found)) + " found")
+sys.exit(1 if found else 0)'
+read_text() {
+  hit=$(LC_ALL=C grep -a -nE 'Claude-Session:|claude\.ai/code/session_' "$TMPTAG"); rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "pre-push REFUSED: $1 carries a session trailer/URL in its text." >&2
+    printf '%s\n' "$hit" | sed 's/^/      text line /' >&2
+  fi
+  [ "$rc" -eq 1 ] || return 1
+  LC_ALL=C grep -a -qE '@@[A-Z]+COMMIT@@' "$TMPTAG"; rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "pre-push REFUSED: $1 holds the record mark of a gate (two at-signs, a word, COMMIT, two at-signs); the gate cannot read past it." >&2
+  fi
+  [ "$rc" -eq 1 ] || return 1
+  probe=$(GIT_AUTHOR_NAME=pre-push GIT_AUTHOR_EMAIL=pre-push@example.invalid \
+    GIT_COMMITTER_NAME=pre-push GIT_COMMITTER_EMAIL=pre-push@example.invalid \
+    git commit-tree "$2^{tree}" -p "$2" < "$TMPTAG") && [ -n "$probe" ] || return 1
+  ( cd "$ROOT" && "$PY" "$GATE" --range "$2..$probe" && "$PY" -I -c "$TEXT_SCAN" "$TRAILERS" "$TMPTAG" "$1" ) < /dev/null
+}
+# The WHOLE object is read, its header with it: a tag's own name is published too.
+read_tag_text() { git cat-file tag "$1" > "$TMPTAG" 2>/dev/null && read_text "the annotated tag $1" "$2"; }
 
 status=0
 seen=0
@@ -101,43 +218,114 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       ;;
   esac
 
+  # what this push shares with a branch that origin deleted or wrote again: a commit of it that no tip of origin reaches now was removed there.
+  #   merge-base says "nothing in common" with 1; any other failure, of it or of the list, is not an answer
+  BACK=$STALE
+  for g in $GONE; do
+    MB=$(git merge-base --all "${g%%:*}" "$local_sha" 2>/dev/null); rc=$?
+    [ "$rc" -eq 1 ] && continue
+    [ "$rc" -eq 0 ] && NEW=$(new_to_origin "$MB") && [ -z "$NEW" ] && continue
+    g=${g#*:}; BACK=$(stale "${g%%:*}" "${g#*:}")
+  done
+  if [ -n "$BACK" ]; then
+    echo "pre-push REFUSED: ${BACK}." >&2
+    echo "  ${local_ref:-<ref>} -> ${remote_ref:-<ref>} could publish commits again that were removed there. Run: git fetch --prune origin" >&2
+    echo "  -- then look at what changed, and push: it is read as any other push is." >&2
+    status=1
+    continue
+  fi
+
+  # A tag of a blob or a tree has no commit to read, and every `rev-list` below would
+  # fail on it: refused, never "adds NO commit" (ARM 3d-tag).
+  # `tip` is the commit itself: an annotated tag has a name of its own, which is never
+  # equal to a merge-base, and a release tag on main was refused for it (ARM 3e-clean).
+  if ! tip=$(git rev-parse --verify --quiet "${local_sha}^{commit}" 2>/dev/null) || [ -z "$tip" ]; then
+    echo "pre-push REFUSED: ${local_ref:-<ref>} does not name a commit; this hook cannot read what it holds." >&2
+    status=1
+    continue
+  fi
+
+  # ---- THE NAME OF THE REF: as a page prints it, as the subject of a merge will quote it, after the owner's name, and as what follows refs/ ----
+  name=${remote_ref#refs/}; name=${name#*/}
+  if ! printf '%s\nfrom owner/%s\n%s\n' "$name" "$name" "${remote_ref#refs/}" > "$TMPTAG" || ! read_text "the name of the pushed ref" "$tip"; then
+    echo "pre-push REFUSED: the name of the pushed ref (${local_ref:-<ref>} -> its name at the remote) is not clean, or could not be read." >&2
+    status=1
+    continue
+  fi
+
+  # ---- ARM 0: the text of an annotated tag, and of each tag inside it --------
+  obj=$local_sha
+  while [ -n "$obj" ] && [ "$(git cat-file -t "$obj" 2>/dev/null)" = tag ]; do
+    if ! read_tag_text "$obj" "$tip"; then
+      echo "pre-push REFUSED: the text of the annotated tag ${obj} (${local_ref:-<ref>}) is not clean, or could not be read." >&2
+      echo "  Write the tag again (git tag -f -a) before the push: a pushed tag object" >&2
+      echo "  is served by sha as a commit is." >&2
+      status=1
+      continue 2
+    fi
+    echo "pre-push OK: the text of the annotated tag ${obj} (${local_ref:-<ref>}) is read."
+    obj=$(git cat-file tag "$obj" | sed -n '1s/^object //p')
+  done
+  # The chain ends at the commit itself. Anything else is a step that failed, with a tag behind it unread.
+  if [ "$obj" != "$tip" ]; then
+    echo "pre-push REFUSED: the chain of ${local_ref:-<ref>} does not lead to its commit ${tip}; a tag in it could not be read." >&2
+    status=1
+    continue
+  fi
+
   RANGE=
   WHY=
   if [ -n "${remote_sha:-}" ] && [ "$remote_sha" != "$ZERO" ] \
-     && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
-    # A remote sha must be REACHABLE, not merely non-empty: after a history
-    # rewrite the remote tip names commits this clone no longer has, and
-    # `<dead-sha>..HEAD` makes git exit 128 -- a spurious refusal on clean
-    # content. The CI gates learned this the expensive way; it is carried here.
-    RANGE="${remote_sha}..${local_sha}"
+     && [ -n "$(git rev-list -n 1 "${remote_sha}..${tip}" 2>/dev/null)" ]; then
+    # `remote..local` is taken whenever it HOLDS A COMMIT. It is empty in two cases,
+    # and both are read like a new ref, below:
+    #   the old tip is not in this clone (a history rewrite; git exits 128), and
+    #   the push REWINDS the ref, so nothing in it is new to the old tip (the gate
+    #   would refuse "scanned ZERO commits": prove_pre_push.sh ARM 3c).
+    # NOT AN ANCESTRY TEST: that also sends a REBASED or REWRITTEN ref below, where a
+    # rewrite from the root is read by its messages alone, and a clone that has not
+    # fetched since a purge of main skips the purged commit (ARM 3d).
+    RANGE="${remote_sha}..${tip}"
     WHY="delta against the remote tip"
   else
-    DEF=$(default_remote_branch) || DEF=
     MB=
-    [ -n "$DEF" ] && MB=$(git merge-base "$DEF" "$local_sha" 2>/dev/null)
-    if [ -n "${MB:-}" ] && [ "$MB" != "$(git rev-parse "$local_sha")" ]; then
-      RANGE="${MB}..${local_sha}"
-      WHY="ref new to origin (or its tip unreachable): merge-base with $DEF"
+    [ -n "$DEF" ] && MB=$(git merge-base "$DEF" "$tip" 2>/dev/null)
+    if [ -n "${MB:-}" ] && [ "$MB" != "$tip" ]; then
+      RANGE="${MB}..${tip}"
+      WHY="ref new to origin (or rewound): merge-base with $DEF"
     else
       # The merge-base arm degenerates when the pushed ref IS the default
       # branch's tip, or is an ancestor of it. Bound the new commits directly.
-      NEW=$(git rev-list "$local_sha" --not --remotes=origin 2>/dev/null)
+      # An error here prints nothing too, and nothing is what "adds NO commit" looks
+      # like: refused (ARM 3h-list).
+      if ! NEW=$(new_to_origin "$tip"); then
+        echo "pre-push REFUSED: the commits of ${local_ref:-<ref>} that origin lacks could not be listed; git's words are above." >&2
+        status=1
+        continue
+      fi
       if [ -z "${NEW:-}" ]; then
-        echo "pre-push OK: ${local_ref:-<ref>} -> ${remote_ref:-<ref>} adds NO commit that origin does not already have; nothing to scan."
+        echo "pre-push OK: ${local_ref:-<ref>} -> ${remote_ref:-<ref>} adds NO commit that origin does not already have; nothing to scan.${BRNOTE}"
         continue
       fi
       OLDEST=$(printf '%s\n' "$NEW" | tail -1)
       BASE=$(git rev-parse --verify --quiet "${OLDEST}^" 2>/dev/null) || BASE=
       if [ -n "${BASE:-}" ]; then
-        RANGE="${BASE}..${local_sha}"
+        RANGE="${BASE}..${tip}"
         WHY="no usable merge-base: parent of the oldest commit origin lacks"
       else
-        # A ROOT commit is in the delta, so there is no two-dot range that
-        # contains it. Stated, never hidden: on a one-dot range the gate's file
-        # arm cannot run (`git diff <one-dot>` compares the WORKING TREE, not a
-        # delta), so this push is scanned BY MESSAGE ONLY.
-        RANGE="$local_sha"
-        WHY="ROOT COMMIT in the delta -- one-dot range, MESSAGE ARM ONLY (declared gap, not a clean bill)"
+        # A ROOT commit is in the delta: no commit stands before it, and a one-dot range is read by its messages alone (`git diff <one-dot>`
+        # compares the WORKING TREE). So an EMPTY commit stands before it, one that nothing names and nothing pushes, and the files are read
+        # too (ARM 23r). The range then holds all that the ref reaches, what origin has with it: that refuses too much, never too little.
+        EMPTY=$(git mktree < /dev/null) \
+          && BASE=$(GIT_AUTHOR_NAME=pre-push GIT_AUTHOR_EMAIL=pre-push@example.invalid GIT_COMMITTER_NAME=pre-push GIT_COMMITTER_EMAIL=pre-push@example.invalid \
+               git commit-tree "$EMPTY" -m "before the first commit" < /dev/null) || BASE=
+        if [ -z "$BASE" ]; then
+          echo "pre-push REFUSED: ${local_ref:-<ref>} brings a root commit, and the empty commit to read it against could not be made." >&2
+          status=1
+          continue
+        fi
+        RANGE="${BASE}..${tip}"
+        WHY="a ROOT commit in the delta: all of it, from an empty tree"
       fi
     fi
   fi
@@ -148,8 +336,25 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   # The same two shapes the commit-msg hook refuses. The literal below must stay
   # MID-LINE: scripts/check_commit_trailers.py scans tracked file contents for
   # the same key anchored at line start, and this file is tracked.
-  for sha in $(git rev-list "$RANGE" 2>/dev/null); do
-    hit=$(git log -1 --format=%B "$sha" | grep -nE 'Claude-Session:|claude\.ai/code/session_') || continue
+  # A git that fails here is not an empty range or a clean message (ARM 3i-tools).
+  if ! SHAS=$(git rev-list "$RANGE") || [ -z "$SHAS" ]; then
+    echo "pre-push REFUSED: the commits of ${RANGE} could not be listed (${local_ref:-<ref>})." >&2
+    status=1
+    continue
+  fi
+  for sha in $SHAS; do
+    if ! git log -1 --format=%B "$sha" > "$TMPTAG"; then
+      echo "pre-push REFUSED: the message of commit ${sha} could not be read for a session trailer (git log failed)." >&2
+      bad=1
+      continue
+    fi
+    hit=$(LC_ALL=C grep -a -nE 'Claude-Session:|claude\.ai/code/session_' "$TMPTAG"); rc=$?
+    [ "$rc" -eq 1 ] && continue
+    if [ "$rc" -ne 0 ]; then
+      echo "pre-push REFUSED: the message of commit ${sha} could not be read for a session trailer (grep: ${rc})." >&2
+      bad=1
+      continue
+    fi
     short=$(git rev-parse --short "$sha")
     subj=$(git log -1 --format=%s "$sha")
     echo "pre-push REFUSED: commit ${short} carries a session trailer/URL in its message." >&2
@@ -180,7 +385,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   fi
 
   n=$(git rev-list --count "$RANGE" 2>/dev/null) || n="?"
-  echo "pre-push OK [session-trailer + private-paths]: ${local_ref:-<ref>} -> ${remote_ref:-<ref>}, range ${RANGE} (${WHY}), ${n} commit(s) scanned."
+  echo "pre-push OK [session-trailer + private-paths]: ${local_ref:-<ref>} -> ${remote_ref:-<ref>}, range ${RANGE} (${WHY}), ${n} commit(s) scanned.${BRNOTE}"
 done < "$TMPIN"
 
 if [ "$seen" -eq 0 ]; then
