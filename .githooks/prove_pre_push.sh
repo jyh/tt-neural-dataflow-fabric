@@ -707,14 +707,19 @@ git -C "$W" remote set-url --push origin "$REMOTE"
 run_push 1 red-23x-address "file://$REMOTE/" dangle23:refs/heads/address
 expect_out red-23x-address "origin could not be asked"
 [ -z "$(remote_tip address)" ] || { bad "red-23x-address: THE REF REACHED THE REMOTE"; git -C "$REMOTE" update-ref -d refs/heads/address; }
+git -C "$W" remote set-url --push origin "$REMOTE"; ln -s "$REMOTE" "$W/bare-path.git"
+run_push 1 red-23x-address-bare bare-path.git dangle23:refs/heads/address
+expect_out red-23x-address-bare "origin could not be asked"
+[ -z "$(remote_tip address)" ] || { bad "red-23x-address-bare: THE REF REACHED THE REMOTE"; git -C "$REMOTE" update-ref -d refs/heads/address; }
+rm -f -- "${W:?}/bare-path.git"
 git -C "$W" config --unset remote.origin.pushurl
-eval "$(sed -n '/^place() {/,/^}/p' "$HOOK")"   # the hook's own function: one place, spelled in nine ways, and five that are other places
-for u in ssh://git@github.com:22/owner/repo.git https://github.com:443/owner/repo https://github.com/Owner/repo.git https://github.com/owner/repo https://user:key@github.com/owner/repo/ git@github.com:owner/repo.git ssh://git@github.com/owner/repo.git git+ssh://git@GitHub.com/owner/repo github.com:owner/repo; do
+eval "$(sed -n '/^place() {/,/^}/p' "$HOOK")"   # the hook's own function: one place, spelled in twelve ways, and five that are other places
+for u in ssh://git@github.com:22/owner/repo.git https://github.com:443/owner/repo https://github.com/Owner/repo.git https://github.com/owner/repo https://user:key@github.com/owner/repo/ git@github.com:owner/repo.git ssh://git@github.com/owner/repo.git git+ssh://git@GitHub.com/owner/repo github.com:owner/repo git+ssh://git@github.com:22/owner/repo ssh+git://git@github.com:22/owner/repo.git http://github.com:80/owner/repo; do
   [ "$(place "$u" 2>/dev/null)" = github.com/owner/repo ] || bad "red-23x-address: $u is not read as the place it names"; done
 for u in https://github.com/owner/repo2 https://example.com/owner/repo /srv/owner/repo.git ssh://git@github.com:2222/owner/repo.git git@github.com:22/owner/repo.git; do [ "$(place "$u" 2>/dev/null)" = github.com/owner/repo ] && bad "red-23x-address: $u is read as another place"; done
 # on this disk a place is its directory: git finds `one` at one.git when nothing else is there, and `two` beside two.git is another repository
 mkdir -p "$SBX/pl/one.git" "$SBX/pl/two.git" "$SBX/pl/two"; ln -s one.git "$SBX/pl/link"
-for u in "$SBX/pl/one" "$SBX/pl/one.git/" "file://$SBX/pl/one.git" "$SBX/pl/link"; do
+for u in "$SBX/pl/one" "$SBX/pl/one.git/" "file://$SBX/pl/one.git" "file://localhost$SBX/pl/one.git" "$SBX/pl/link"; do
   [ "$(place "$u" 2>/dev/null)" = "$(place "$SBX/pl/one.git" 2>/dev/null)" ] || bad "red-23x-address: ${u#"$SBX/"} is not read as the directory it names"; done
 [ "$(place "$SBX/pl/two" 2>/dev/null)" != "$(place "$SBX/pl/two.git" 2>/dev/null)" ] || bad "red-23x-address: two and two.git, both there, are read as one place"
 [ "$(place "$SBX/pl/Gone.git" 2>/dev/null)" != "$(place "$SBX/pl/gone" 2>/dev/null)" ] || bad "red-23x-address: two places that are not there are read as one"
@@ -807,6 +812,9 @@ for how in gone rebased; do
   run_push 1 "red-23n-peer-$how-back" origin "back-$how"
   expect_out "red-23n-peer-$how-back" "is not what this clone last fetched"
   off_peer "red-23n-peer-$how-back" "back-$how"
+  ROOT23=$(git -C "$W" commit-tree "$GOOD^{tree}" -m "own-root-$how: shares no commit with what was removed" < /dev/null)
+  run_push 0 "green-23n-peer-$how-root" origin "$ROOT23:refs/heads/own-root-$how"
+  git -C "$SBX/trunk.git" update-ref -d "refs/heads/own-root-$how" 2>/dev/null
   git -C "$W" fetch -q --prune origin
   run_push 0 "green-23n-peer-$how-pruned" origin "back-$how"
 done
