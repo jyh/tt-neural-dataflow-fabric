@@ -204,7 +204,8 @@ note "ARM 1  clean first push (new ref, root commit in the delta)   expect 0"
 commit_file seed.txt "a role-worded line: the helm minuted it in its own brief" "seed: the clean base"
 run_push 0 green-first-push origin main
 expect_out green-first-push "pre-push OK"
-expect_out green-first-push "MESSAGE ARM ONLY"
+expect_out green-first-push "from an empty tree"
+expect_out green-first-push "added lines scanned"
 GOOD=$(git -C "$W" rev-parse HEAD)
 
 # ── ARM 2 ── ordinary push onto an existing ref: a TWO-DOT range, so the gate's
@@ -434,6 +435,7 @@ done
 note "ARM 3e-tools  grep fails, then sed fails, in the hook          expect 1"
 REAL_PATH=$PATH
 for t in grep sed; do mkdir -p "$SBX/no-$t"; printf '#!/bin/sh\nexit 2\n' > "$SBX/no-$t/$t"; chmod +x "$SBX/no-$t/$t"; done
+printf '#!/bin/sh\ncase "$*" in *"object //p"*) exit 2;; esac\nexec "%s" "$@"\n' "$(command -v sed)" > "$SBX/no-sed/sed"   # where the chain of tags is read, and nowhere before it
 if "$SBX/no-grep/grep" x /dev/null; [ $? -eq 2 ]; then :; else bad "red-tag-no-grep: the failing grep does not run"; fi
 PATH="$SBX/no-grep:$REAL_PATH"; git -C "$W" push origin refs/tags/s3e > "$OUT" 2>&1; rc=$?; PATH=$REAL_PATH
 if [ "$rc" -eq 1 ]; then printf '  ok   %-22s exit=%s (expected 1)\n' red-tag-no-grep "$rc"; else printf '  FAIL %-22s exit=%s expected=1\n' red-tag-no-grep "$rc"; fail=$((fail + 1)); fi
@@ -541,7 +543,7 @@ git -C "$W" replace -d "$REPL3I" "$(git -C "$W" rev-parse refs/tags/r3i)" >/dev/
 note "ARM 3i-name  a private path in the NAME of a ref               expect 1"
 git -C "$W" checkout -q -f tagged3i
 for pair in "light:HEAD:refs/tags/$PRIVATE_PATH" "note:refs/tags/clean3i:refs/tags/$PRIVATE_PATH" "branch:HEAD:refs/heads/$PRIVATE_PATH" "known:$GOOD:refs/heads/$PRIVATE_PATH" \
-            "alone:HEAD:refs/heads/$ROOTLESS_PATH" "merge:HEAD:refs/heads/a/$ROOT_WORD"; do   # the last two: only the name by itself, and only the name after an owner's, are refused
+            "alone:HEAD:refs/heads/$ROOTLESS_PATH" "merge:HEAD:refs/heads/a/$ROOT_WORD" "space:HEAD:refs/$PRIVATE_PATH"; do   # only the name by itself, only the name after an owner's, and only what follows refs/, are refused
   label="red-name-${pair%%:*}"; spec=${pair#*:}
   run_push 1 "$label" origin "$spec"
   expect_out "$label" "the name of the pushed ref"
@@ -700,8 +702,79 @@ expect_out green-23x-unasked "origin could not be asked"
 note "ARM 23x-origin  origin cannot be asked, the push is for origin expect 1"
 drive_hook 1 red-23x-origin '' "refs/heads/dangle23 $(git -C "$W" rev-parse dangle23) refs/heads/dangle23 $(printf '%040d' 0)"
 expect_out red-23x-origin "origin could not be asked"
+note "ARM 23x-address  the same, and the push names origin by address expect 1"
+git -C "$W" remote set-url --push origin "$REMOTE"
+run_push 1 red-23x-address "file://$REMOTE/" dangle23:refs/heads/address
+expect_out red-23x-address "origin could not be asked"
+[ -z "$(remote_tip address)" ] || { bad "red-23x-address: THE REF REACHED THE REMOTE"; git -C "$REMOTE" update-ref -d refs/heads/address; }
+git -C "$W" config --unset remote.origin.pushurl
+eval "$(sed -n '/^place() {/p' "$HOOK")"   # the hook's own line: one place, spelled in seven ways, and three that are other places
+for u in https://github.com/Owner/repo.git https://github.com/owner/repo https://user:key@github.com/owner/repo/ git@github.com:owner/repo.git ssh://git@github.com/owner/repo.git git+ssh://git@GitHub.com/owner/repo github.com:owner/repo; do
+  [ "$(place "$u" 2>/dev/null)" = github.com/owner/repo ] || bad "red-23x-address: $u is not read as the place it names"; done
+for u in https://github.com/owner/repo2 https://example.com/owner/repo /srv/owner/repo.git; do [ "$(place "$u" 2>/dev/null)" = github.com/owner/repo ] && bad "red-23x-address: $u is read as another place"; done
 git -C "$W" remote set-url origin "$REMOTE"
+note "ARM 23x-list  what origin has could not be read                expect 1"
+drive_hook 1 red-23x-list '"cat-file --batch-check"*' "refs/heads/dangle23 $(git -C "$W" rev-parse dangle23) refs/heads/dangle23 $(printf '%040d' 0)"
+expect_out red-23x-list "what origin has now could not be read"
+
+# 23r: a branch with a ROOT of its own. No commit stands before it, so an empty one does, and its files are read as any others are.
+note "ARM 23r  a new root, a leak in a FILE of it                    expect 1"
+git -C "$W" checkout -q --orphan root23r
+commit_file root23r.txt "the record is at $PRIVATE_PATH" "root23r: a clean message over a dirty line"
+run_push 1 red-23r-root origin root23r
+expect_out red-23r-root "private-record path"
+[ -z "$(remote_tip root23r)" ] || { bad "red-23r-root: THE REF REACHED THE REMOTE"; git -C "$REMOTE" update-ref -d refs/heads/root23r; }
+
+drive_hook 1 red-23r-no-base '"commit-tree "*"before the first commit"*' "refs/heads/root23r $(git -C "$W" rev-parse HEAD) refs/heads/root23r $(printf '%040d' 0)"
+expect_out red-23r-no-base "the empty commit to read it against could not be made"
+
+# 23n: THE CLONE KNOWS NO DEFAULT BRANCH OF ORIGIN: it holds one branch alone, or the default has another name and origin/HEAD is not set (23n-trunk).
+#   The branches that it does hold are asked after instead, or what origin has now is unknown here and nothing says "stale".
+git -C "$W" checkout -q -b dev23n "$GOOD"
+commit_file dev23n.txt "nothing wrong with this line" "dev23n: a clean commit"
+W23=$W
+hooked_clone() { # <remote> <clone args...>: $W becomes a clone of it that this hook guards
+  _rm=$1; shift; W="$SBX/clone23n"; rm -rf -- "${W:?}"
+  git clone -q "$@" "$_rm" "$W" && mkdir -p "$W/.githooks" "$W/scripts" || bad "hooked_clone: the fixture's clone was not made"
+  cp "$HOOK" "$W/.githooks/pre-push"; chmod +x "$W/.githooks/pre-push"
+  cp "$PATHS_GATE" "$W/scripts/check_private_paths.py"; cp "$TRAILER_GATE" "$W/scripts/check_commit_trailers.py"
+  for _kv in user.email=prover@example.invalid "user.name=pre-push prover" commit.gpgsign=false core.autocrlf=false core.hooksPath=.githooks; do git -C "$W" config "${_kv%%=*}" "${_kv#*=}"; done
+}
+moves_on() { # <bare repository> <branch>: somebody else's commit on top of it
+  _on=$(git -C "$1" -c user.name=other -c user.email=other@example.invalid commit-tree "$2^{tree}" -p "$2" -m "$2: somebody else's commit") && git -C "$1" update-ref "refs/heads/$2" "$_on" || bad "moves_on $2: the fixture did not move"
+}
+no_default() { # <label> <bare repository>: the clone $W, whose origin has moved on, pushes a leak in a file and then a clean commit
+  git -C "$W" checkout -q -b topic23n
+  commit_file topic23n.txt "the record is at $PRIVATE_PATH" "topic23n: a clean message over a dirty line"
+  run_push 1 "red-$1" origin topic23n
+  expect_out "red-$1" "private-record path"
+  git -C "$2" rev-parse --verify --quiet refs/heads/topic23n >/dev/null && { bad "red-$1: THE REF REACHED THE REMOTE"; git -C "$2" update-ref -d refs/heads/topic23n; }
+  git -C "$W" reset -q --hard HEAD~1
+  commit_file topic23n.txt "nothing wrong with this line" "topic23n: a clean commit"
+  run_push 0 "green-$1" origin topic23n
+  expect_out "green-$1" "1 commit(s) scanned"
+}
+note "ARM 23n  a clone of one branch, origin has moved on            expect 1, 0"
+git init -q --bare "$SBX/pair.git"; git -C "$W23" push -q --no-verify "$SBX/pair.git" "$GOOD:refs/heads/main" dev23n   # no other branch: a tip that this clone holds would give the range a base
+hooked_clone "$SBX/pair.git" --single-branch -b dev23n
+[ -z "$(git -C "$W" for-each-ref refs/remotes/origin/main refs/remotes/origin/HEAD)" ] || bad "ARM 23n fixture: the clone knows origin's default branch"
+moves_on "$SBX/pair.git" main; moves_on "$SBX/pair.git" dev23n
+no_default 23n-single "$SBX/pair.git"
+note "ARM 23n-purged  its branch was written again at origin         expect 1"
+git -C "$SBX/pair.git" update-ref refs/heads/dev23n "$GOOD"
+run_push 1 red-23n-purged origin dev23n:refs/heads/dev23n-again
+expect_out red-23n-purged "is not what this clone last fetched"
+git -C "$SBX/pair.git" rev-parse --verify --quiet refs/heads/dev23n-again >/dev/null && bad "red-23n-purged: THE REF REACHED THE REMOTE"
+note "ARM 23n-trunk  origin's default has a name nobody knows here   expect 1, 0"
+git init -q --bare "$SBX/trunk.git"; git -C "$W23" push -q --no-verify "$SBX/trunk.git" "$GOOD:refs/heads/trunk"
+hooked_clone "$SBX/trunk.git" -b trunk
+git -C "$W" symbolic-ref --delete refs/remotes/origin/HEAD 2>/dev/null
+[ -n "$(git -C "$W" for-each-ref refs/remotes/origin/trunk)" ] && [ -z "$(git -C "$W" for-each-ref refs/remotes/origin/HEAD)" ] || bad "ARM 23n-trunk fixture: not a clone with a trunk and no origin/HEAD"
+moves_on "$SBX/trunk.git" trunk
+no_default 23n-trunk "$SBX/trunk.git"
+W=$W23
 git -C "$W" checkout -q main
+git -C "$W" branch -q -D root23r dev23n
 git -C "$W" branch -q -D on23u dangle23 orph23
 
 # ── ARM 4 ── a private-record path in a COMMIT MESSAGE.
