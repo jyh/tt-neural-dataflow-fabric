@@ -488,9 +488,9 @@ consequence of one added flip-flop, not a fanout its logic demands. On **2026-09
 clause was amended to at most three datapath violators in the 11–12 band, zero clock-leaf
 unchanged**, and this bundle meets the amended criterion. The provenance of that amendment,
 recorded because a signoff criterion changed without one is worth less than the criterion it
-replaces: the Captain ruled *"ship (B)"* on 2026-09-06 and that ruling covered **the ship
-only**; the count clause was not put to him, and it took the helm's stated default-if-silent,
-which was the lead's own recommendation. The zero-clock-leaf clause was neither amended nor
+replaces: the author ruled *"ship (B)"* on 2026-09-06 and that ruling covered **the ship
+only**; the count clause was not put to the author, and it took the default that the coordinating
+agent had stated, which the agent leading the chip's work had recommended. The zero-clock-leaf clause was neither amended nor
 at issue — and it is the clause this section calls the serious one.
 
 **Why the 08-19 submission carried no such note.** It had 117 fanout violators, 111 of them on the
