@@ -81,6 +81,21 @@ in the SaltWorks repository, [github.com/jyh/saltworks](https://github.com/jyh/s
 under `SaltWorks/HDL/` and `SaltWorks/Silicon/`. The proofs about `ser_organ` are about its
 structure; none states what it sends.
 
-`.devcontainer/`, `.vscode/`, `LICENSE` and the workflows other than `scrub.yml` come
-from TinyTapeout's template repository. `scrub.yml`, `scripts/` and `.githooks/` are
-this repository's own publication checks, added after submission.
+`.devcontainer/`, `.vscode/`, `LICENSE`, `test/tb.gtkw` and the workflows other than `scrub.yml` come
+from TinyTapeout's template repository as they are. `info.yaml`, `src/config.json`, `docs/info.md` and the
+other files of `test/`, except `sky130_models.v`, began as files of that template. `scrub.yml`, `scripts/` and
+`.githooks/` are this repository's own publication checks, added after submission.
+
+## Made with
+
+Claude models of Anthropic, working as agents under Jason Hickey's direction, wrote the RTL, the test bench and
+the documents, and, in SaltWorks, the Lean models and the generators behind the two emitted netlists. That no RTL
+was written by a human rests on the author's word: some of the commits do not name their writer.
+
+The submitted layout was made by TinyTapeout's GitHub action,
+[tt-gds-action](https://github.com/TinyTapeout/tt-gds-action), with
+[LibreLane](https://github.com/librelane/librelane) 3.0.5, which ran Yosys for synthesis, OpenROAD for
+placement and routing, and Magic to write the layout file. The outline of the tile and the places of its pins come
+from TinyTapeout's template. The process is SkyWater's open 130 nm process, sky130A, as
+[open_pdks](https://github.com/fossi-foundation/open-pdks) packages it (version `8afc8346a57f`). The bench runs on
+cocotb and Icarus Verilog.
